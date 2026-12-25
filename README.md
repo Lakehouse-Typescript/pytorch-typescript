@@ -1,0 +1,162 @@
+# pytorch-typescript
+
+Train neural networks on the CPU in Node.js 20+ and modern browsers. Exchange
+weights with Python PyTorch using SafeTensors. The runtime is written in
+TypeScript and uses JavaScript typed arrays and ES modules.
+
+[Supported operations](FEATURES.md) · [Training example](examples/train.mjs) ·
+[Sequence training](examples/sequence.mjs) · [Streaming](examples/streaming.ts) ·
+[Custom module](examples/classifier.ts) · [Reference checks](reference/README.md)
+
+## Quick start
+
+From the project directory, install the development tools and run the demo.
+
+```sh
+npm ci
+npm run demo
+```
+
+The demo trains a two-layer classifier, saves its weights to memory and reloads
+them into a fresh model. The predicted labels for XOR are `[0, 1, 1, 0]`.
+
+To use the local package from another project, run `npm pack` here and install
+the resulting archive with `npm install /path/to/pytorch-typescript-0.2.0.tgz`.
+
+## Train a classifier
+
+```js
+import { torch, nn, optim } from "pytorch-typescript";
+
+torch.manualSeed(42);
+const x = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]]);
+const y = torch.tensor([0, 1, 1, 0], { dtype: "int32" });
+const model = new nn.Sequential(
+  new nn.Linear(2, 8), new nn.Tanh(), new nn.Linear(8, 2)
+);
+const optimizer = new optim.Adam(model.parameters(), { lr: 0.05 });
+
+for (let epoch = 0; epoch < 150; epoch++) {
+  optimizer.zeroGrad();
+  const loss = nn.functional.crossEntropy(model.forward(x), y);
+  loss.backward();
+  optimizer.step();
+}
+
+model.eval();
+const labels = torch.noGrad(() => model.forward(x).argmax(1));
+console.log(labels.toArray()); // [0, 1, 1, 0]
+```
+
+Pass raw logits to cross entropy. Use `model.eval()` for prediction so dropout
+and batch normalization switch to evaluation behavior. Use a synchronous
+`torch.noGrad` callback for inference.
+
+## Train on sequences
+
+Run `npm run demo:sequence` to train a GRU to remember the first symbol
+after reading an entire sequence. The example uses different sequence lengths,
+reloads the model and resumes inference from a saved hidden state.
+
+Use `forward()` in a sequential model. To carry state between chunks, call
+`forwardWithState()` on a unidirectional layer. The [streaming example](examples/streaming.ts)
+checks that encoding two consecutive chunks gives the same result as a single pass.
+
+```js
+import { nn, torch } from "pytorch-typescript";
+
+const encoder = new nn.LSTM(3, 8, { batchFirst: true }).eval();
+const input = torch.randn([2, 6, 3]);
+torch.noGrad(() => {
+  const first = encoder.forwardWithState(input.slice(1, 0, 2));
+  const last = encoder.forwardWithState(input.slice(1, 2), first.hidden, first.cell);
+  console.log(last.output.shape); // [2, 4, 8]
+});
+```
+
+For unequal lengths, pad on the right and pass the original lengths in batch order.
+Here the second example ends after two time steps. Its final state reflects
+those two inputs, and the remaining output positions are zero.
+
+```js
+import { nn, torch } from "pytorch-typescript";
+
+const sequences = [torch.randn([5, 3]), torch.randn([2, 3])];
+const batch = nn.utils.rnn.padSequence(sequences, true);
+const gru = new nn.GRU(3, 8, { batchFirst: true });
+const { hidden } = gru.forwardPadded(batch, [5, 2]);
+const head = new nn.Linear(8, 4);
+const scores = head.forward(hidden.select(0, -1)).softmax(-1);
+const { values, indices } = scores.topk(2);
+console.log(indices.toArray(), values.toArray());
+```
+
+## Inspect gradients
+
+```js
+import { torch } from "pytorch-typescript";
+
+const x = torch.tensor([2, 3], { requiresGrad: true });
+x.square().sum().backward();
+console.log(x.grad.toArray()); // [4, 6]
+```
+
+Gradients accumulate on leaves. Call `zeroGrad()` before each independent
+step. Use `retainGrad()` on an intermediate to inspect its gradient. For a
+vector output, pass a tensor of the same shape to `backward(seed)`.
+
+## Exchange weights with Python
+
+Define matching layers and shapes on both sides. This Python example saves
+a small model with the state names that PyTorch assigns to sequential layers.
+
+```python
+import torch
+from safetensors.torch import save_file
+
+model = torch.nn.Sequential(
+    torch.nn.Linear(3, 6), torch.nn.Tanh(), torch.nn.Linear(6, 2)
+)
+save_file(model.state_dict(), "model.safetensors")
+```
+
+In Node.js, load the weights, predict one row and write a fresh snapshot.
+
+```js
+import { readFileSync, writeFileSync } from "node:fs";
+import { torch, nn } from "pytorch-typescript";
+
+const model = new nn.Sequential(
+  new nn.Linear(3, 6), new nn.Tanh(), new nn.Linear(6, 2)
+).eval();
+model.loadStateDict(torch.loadSafeTensors(readFileSync("model.safetensors")));
+const scores = torch.noGrad(() => model.forward(torch.tensor([[1, 2, 3]])));
+console.log(scores.toArray());
+writeFileSync("restored.safetensors", torch.saveSafeTensors(model.stateDict()));
+```
+
+In a browser, use `await response.arrayBuffer()` with `torch.loadSafeTensors`.
+Serve the built `dist` directory over HTTP and import from `./dist/index.js`,
+or use the package name in your bundler.
+
+## Resume training
+
+At an epoch boundary, save the model and optimizer state dictionaries separately
+with `torch.saveSafeTensors`. Record the optimizer options, current learning rate,
+epoch and `torch.getRngState()` alongside them. Recreate the same architecture
+and optimizer with the same parameter order, load both dictionaries, then call
+`torch.setRngState(savedState)` before starting the next epoch. This restores the
+random sequence used by dropout and shuffled batches.
+
+## Development
+
+```sh
+npm run typecheck
+npm test
+node reference/package.mjs
+node reference/browser.mjs
+```
+
+The [reference suite](reference/README.md) compares values and gradients
+with Python and trains a classifier on handwritten digits. Python is an
+optional development tool. All runtime operations run locally in JavaScript.

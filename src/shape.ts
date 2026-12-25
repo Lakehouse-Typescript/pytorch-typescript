@@ -1,0 +1,75 @@
+export type Shape = readonly number[];
+
+export function numel(shape: Shape): number {
+  let size = 1;
+  for (const n of shape) {
+    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`Invalid shape [${shape}]`);
+    size *= n;
+    if (!Number.isSafeInteger(size)) throw new RangeError("Tensor size exceeds the safe integer range");
+  }
+  return size;
+}
+
+export function axis(dim: number, rank: number) {
+  if (!Number.isInteger(dim) || dim < -rank || dim >= rank) {
+    throw new RangeError(`Dimension ${dim} outside rank ${rank}`);
+  }
+  return dim < 0 ? dim + rank : dim;
+}
+
+export function same(a: Shape, b: Shape) {
+  return a.length === b.length && a.every((n, i) => n === b[i]);
+}
+
+export function strides(shape: Shape): number[] {
+  const result = new Array<number>(shape.length);
+  let stride = 1;
+  for (let d = shape.length - 1; d >= 0; d--) {
+    result[d] = stride;
+    stride *= shape[d];
+  }
+  return result;
+}
+
+export function broadcast(a: Shape, b: Shape): number[] {
+  const rank = Math.max(a.length, b.length);
+  return Array.from({ length: rank }, (_, i) => {
+    const x = a[i + a.length - rank] ?? 1,
+      y = b[i + b.length - rank] ?? 1;
+    if (x !== y && x !== 1 && y !== 1) throw new RangeError(`Cannot broadcast [${a}] with [${b}]`);
+    return x === 1 ? y : x;
+  });
+}
+
+// A zero stride reuses one value across an expanded dimension.
+export function offset(shape: Shape, layout: Shape): (index: number) => number {
+  const shift = shape.length - layout.length;
+  return (index) => {
+    let result = 0;
+    for (let d = shape.length - 1; d >= shift; d--) {
+      result += (index % shape[d]) * layout[d - shift];
+      index = Math.floor(index / shape[d]);
+    }
+    return result;
+  };
+}
+
+export function project(out: Shape, input: Shape) {
+  if (same(out, input)) return (i: number) => i;
+  if (!input.length) return () => 0;
+  const layout = strides(input).map((s, d) => (input[d] === 1 ? 0 : s));
+  return offset(out, layout);
+}
+
+export function inferred(shape: Shape, size: number) {
+  const result = [...shape];
+  const dim = result.indexOf(-1);
+  if (dim >= 0) {
+    result[dim] = 1;
+    const known = numel(result);
+    if (known === 0) throw new RangeError("Cannot infer dimension from a zero product");
+    result[dim] = size / known;
+  }
+  if (numel(result) !== size) throw new RangeError(`Cannot reshape ${size} values to [${shape}]`);
+  return result;
+}

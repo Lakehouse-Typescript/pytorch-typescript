@@ -1,0 +1,268 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { torch, tensor, ones, zeros, arange, allclose } from "pytorch-typescript";
+
+const grad = { requiresGrad: true, dtype: "float64" };
+const close = (actual, expected) =>
+  assert.ok(allclose(actual, tensor(expected, { dtype: "float64" }), 1e-9, 1e-9), String(actual.toArray()));
+
+test("scalar, ragged and empty tensors", () => {
+  assert.deepEqual(tensor(5).shape, []);
+  assert.equal(tensor([[1]]).item(), 1);
+  assert.throws(() => tensor([1, 2]).item(), /one element/);
+  assert.throws(() => tensor([[1], []]), /rectangular/);
+  assert.deepEqual(tensor([[], []]).shape, [2, 0]);
+  assert.deepEqual(zeros([0, 2]).add(ones([1, 2])).shape, [0, 2]);
+  assert.equal(zeros([0]).sum().item(), 0);
+  assert.ok(Number.isNaN(zeros([0]).mean().item()));
+  assert.throws(() => zeros([-2]));
+  assert.throws(() => zeros([0]).reshape(0, -1));
+  assert.throws(() => ones([4]).reshape(-1, -1));
+  assert.throws(() => ones([2, 3]).add(ones([3, 2])), /broadcast/);
+  assert.throws(() => ones([1], { dtype: "int32", requiresGrad: true }));
+});
+
+test("constructors, immutable shapes, typed data and casts", () => {
+  const data = new Float64Array([2, 3]);
+  const x = tensor(data);
+  data.fill(9);
+  x.data.fill(7);
+  assert.deepEqual(x.toArray(), [2, 3]);
+  assert.equal(x.dtype, "float64");
+  assert.throws(() => {
+    x.shape[0] = 3;
+  });
+  close(torch.linspace(-2, 2, 5), [-2, -1, 0, 1, 2]);
+  close(arange(4, -1, -2), [4, 2, 0]);
+  close(torch.eye(2, 3), [
+    [1, 0, 0],
+    [0, 1, 0],
+  ]);
+  assert.throws(() => arange(0, 4, 0));
+  close(tensor([-2, 0, 4]).to("bool"), [1, 0, 1]);
+  assert.equal(tensor([0, 1, 1]).eq(1).sum().item(), 2);
+  assert.equal(allclose(tensor(Infinity), tensor(-Infinity)), false);
+  assert.equal(allclose(tensor(NaN), tensor(NaN), 0, 0, true), true);
+});
+
+test("branches accumulate once per edge, retain intermediate gradients and reset", () => {
+  const x = tensor([2, 3], grad);
+  const u = x.square().retainGrad();
+  const y = u.add(x).mul(u);
+  assert.throws(() => y.backward(), /gradient/);
+  assert.throws(() => y.backward(tensor(1)), /shape/);
+  y.backward(tensor([1, 2]));
+  close(x.grad, [44, 270]);
+  close(u.grad, [10, 42]);
+  y.backward(ones([2]));
+  close(x.grad, [88, 405]);
+  assert.equal(y.grad, null);
+  x.zeroGrad();
+  assert.equal(x.grad, null);
+  assert.equal(x.detach().requiresGrad, false);
+});
+
+test("iterative backward handles long graphs and checks forward versions", () => {
+  const x = tensor(1, grad);
+  let y = x;
+  for (let i = 0; i < 10000; i++) y = y.neg();
+  y.backward();
+  assert.equal(x.grad.item(), 1);
+  const scale = tensor(2);
+  const z = x.mul(scale);
+  scale.copy_(tensor(3));
+  assert.throws(() => z.backward(), /changed/);
+  assert.equal(x.grad.item(), 1);
+  assert.throws(() =>
+    torch.noGrad(() => {
+      throw new Error("failure");
+    }),
+  );
+  assert.equal(torch.isGradEnabled(), true);
+  assert.equal(torch.noGrad(() => x.exp()).requiresGrad, false);
+});
+
+test("broadcasting, reduction axes, tied extrema and zero sizes", () => {
+  const x = tensor([[1], [3]], grad);
+  const y = tensor([2, 4, 6], grad);
+  x.mul(y).mean(1).sum().backward();
+  close(x.grad, [[4], [4]]);
+  close(y.grad, [4 / 3, 4 / 3, 4 / 3]);
+  const a = tensor(
+    [
+      [1, 3, 3],
+      [4, 4, 2],
+    ],
+    grad,
+  );
+  a.amax(-1).sum().backward();
+  close(a.grad, [
+    [0, 0.5, 0.5],
+    [0.5, 0.5, 0],
+  ]);
+  close(a.argmax(1), [1, 0]);
+  close(a.amin(1, true), [[1], [2]]);
+  close(a.variance(1), [4 / 3, 4 / 3]);
+  assert.throws(() => a.sum([1, -1]));
+  assert.throws(() => a.sum(-3));
+  const b = ones([1, 2], grad);
+  b.expand([0, 2]).sum().backward();
+  close(b.grad, [[0, 0]]);
+});
+
+test("permutation, stepped slices, repeated gather, stack and cat scatter gradients", () => {
+  const a = arange(12).reshape(3, 4).detach().requiresGrad_();
+  const z = a.T.slice(0, -4, -1, 2).indexSelect(1, tensor([1, 1, 2]));
+  close(z, [
+    [4, 4, 8],
+    [6, 6, 10],
+  ]);
+  torch.stack([z, z], -1).sum().backward();
+  close(a.grad, [
+    [0, 0, 0, 0],
+    [4, 0, 4, 0],
+    [2, 0, 2, 0],
+  ]);
+  close(torch.cat([a, a], 1).select(-1, -1), [3, 7, 11]);
+  assert.deepEqual(a.unsqueeze(-1).squeeze().shape, a.shape);
+  assert.throws(() => a.permute([1, 1]));
+  assert.throws(() => a.indexSelect(0, tensor([-1])));
+  assert.throws(() => a.slice(1, 0, 1, 0));
+  assert.throws(() => torch.cat([a, a.T]));
+});
+
+test("vector, batched and empty matrix products", () => {
+  close(tensor([2, 3]).matmul(tensor([3, 4])), 18);
+  const a = tensor([1, 2], grad);
+  const b = arange(12).reshape(2, 2, 3).detach().requiresGrad_();
+  const y = a.matmul(b);
+  close(y, [
+    [6, 9, 12],
+    [24, 27, 30],
+  ]);
+  y.sum().backward();
+  close(a.grad, [24, 42]);
+  close(b.grad, [
+    [
+      [1, 1, 1],
+      [2, 2, 2],
+    ],
+    [
+      [1, 1, 1],
+      [2, 2, 2],
+    ],
+  ]);
+  close(zeros([2, 0]).matmul(zeros([0, 2])), [
+    [0, 0],
+    [0, 0],
+  ]);
+  assert.throws(() => a.matmul(ones([3, 4])));
+  assert.throws(() => a.matmul(tensor(1)));
+});
+
+test("stable normalized exponentials and log sum exp", () => {
+  const x = tensor(
+    [
+      [10000, 10000],
+      [-10000, -10000],
+    ],
+    grad,
+  );
+  close(x.softmax(1), [
+    [0.5, 0.5],
+    [0.5, 0.5],
+  ]);
+  close(x.logsumexp(-1), [10000 + Math.log(2), -10000 + Math.log(2)]);
+  x.logSoftmax(1).sum().backward();
+  close(x.grad, [
+    [0, 0],
+    [0, 0],
+  ]);
+  assert.equal(tensor([-Infinity, -Infinity]).logsumexp(0).item(), -Infinity);
+});
+
+test("central differences check nonlinear chains", () => {
+  const fn = (x) => x.log1p().sin().mul(x.tanh()).add(x.pow(1.7).sqrt()).div(x.sigmoid()).add(x.silu()).sum();
+  const values = [0.1, 0.7, 1.4, 2.7];
+  const x = tensor(values, grad);
+  fn(x).backward();
+  const expected = values.map((_, i) => {
+    const sample = (h) =>
+      fn(
+        tensor(
+          values.map((v, j) => (i === j ? v + h : v)),
+          grad,
+        ),
+      ).item();
+    return (sample(1e-5) - sample(-1e-5)) / 2e-5;
+  });
+  assert.ok(allclose(x.grad, tensor(expected, grad), 1e-7, 1e-7));
+});
+
+test("gather and where route gradients and preserve integer indices", () => {
+  const a = tensor(
+    [
+      [2, 3, 5],
+      [7, 11, 13],
+    ],
+    grad,
+  );
+  const mask = tensor([[true], [false]]);
+  const b = torch.gather(
+    a,
+    1,
+    tensor([
+      [1, 1],
+      [0, 2],
+    ]),
+  );
+  torch.where(mask, b, -2).sum().backward();
+  close(a.grad, [
+    [0, 2, 0],
+    [0, 0, 0],
+  ]);
+  assert.equal(tensor([1, 2], { dtype: "int32" }).maskedFill(tensor([true, false]), 0).dtype, "int32");
+  assert.throws(() => a.gather(1, tensor([[0, 4]])));
+  assert.throws(() => a.gather(0, tensor([0])));
+  assert.throws(() => torch.where(a, b, 1));
+  assert.deepEqual(
+    torch.chunk(arange(7), 3).map((x) => x.toArray()),
+    [[0, 1, 2], [3, 4, 5], [6]],
+  );
+});
+
+test("normalized reductions handle scalar, empty and non-last axes", () => {
+  close(tensor(7).softmax(0), 1);
+  close(tensor(7).logSoftmax(-1), 0);
+  close(zeros([2, 0]).logsumexp(1), [-Infinity, -Infinity]);
+  const x = tensor(
+    [
+      [1, 0],
+      [1, 0],
+    ],
+    grad,
+  );
+  x.logsumexp(0).sum().backward();
+  close(x.grad, [
+    [0.5, 0.5],
+    [0.5, 0.5],
+  ]);
+  close(x.softmax(0), [
+    [0.5, 0.5],
+    [0.5, 0.5],
+  ]);
+});
+
+test("scalar dimension aliases and zero inner dimension gradients", () => {
+  const x = tensor(3, grad);
+  x.squeeze(0).transpose(-1, 0).sum(0).backward();
+  assert.equal(x.grad.item(), 1);
+  assert.equal(x.argmax(-1).item(), 0);
+  assert.equal(x.mean(-1).item(), 3);
+  assert.throws(() => x.argmax(1));
+  const a = zeros([2, 0], grad),
+    b = zeros([0, 3], grad);
+  a.matmul(b).sum().backward();
+  assert.deepEqual(a.grad.shape, a.shape);
+  assert.deepEqual(b.grad.shape, b.shape);
+});
