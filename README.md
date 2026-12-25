@@ -6,22 +6,19 @@ TypeScript and uses JavaScript typed arrays and ES modules.
 
 [Supported operations](FEATURES.md) · [Training example](examples/train.mjs) ·
 [Sequence training](examples/sequence.mjs) · [Streaming](examples/streaming.ts) ·
-[Custom module](examples/classifier.ts) · [Reference checks](reference/README.md)
+[Custom module](examples/classifier.ts) · [Reference checks](reference/README.md) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From the project directory, install the development tools and run the demo.
+Install the library in a Node.js project.
 
 ```sh
-npm ci
-npm run demo
+npm install pytorch-typescript
 ```
 
-The demo trains a two-layer classifier, saves its weights to memory and reloads
-them into a fresh model. The predicted labels for XOR are `[0, 1, 1, 0]`.
-
-To use the local package from another project, run `npm pack` here and install
-the resulting archive with `npm install /path/to/pytorch-typescript-0.2.0.tgz`.
+Save the classifier below as `train.mjs` and run `node train.mjs`. It learns
+XOR and prints `[0, 1, 1, 0]`. To try the weight save and reload example,
+run `node node_modules/pytorch-typescript/examples/train.mjs`.
 
 ## Train a classifier
 
