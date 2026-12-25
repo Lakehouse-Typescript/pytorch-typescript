@@ -103,12 +103,11 @@ interface Step {
 }
 
 // The input projection is independent of the previous state. Sequence modules
-// compute it once for the entire layer, and reuse the transposed recurrent matrix.
+// compute it once for the entire layer, and read the recurrent weights directly in their native layout.
 function transition(kind: Kind, w: RecurrentWeights, activation: "tanh" | "relu") {
-  const recurrent = w.weightHH.T;
-  const projection = w.weightHR?.T;
+  const projection = w.weightHR;
   return (input: Tensor, previous: Step): Step => {
-    let h = previous.hidden.matmul(recurrent);
+    let h = previous.hidden.matmulTransposed(w.weightHH);
     if (w.biasHH) h = h.add(w.biasHH);
     if (kind === "gru") {
       const [ir, iz, inn] = input.chunk(3, -1);
@@ -124,7 +123,7 @@ function transition(kind: Kind, w: RecurrentWeights, activation: "tanh" | "relu"
     const [i, f, g, o] = gates.chunk(4, -1);
     const cell = f.sigmoid().mul(previous.cell!).add(i.sigmoid().mul(g.tanh()));
     const hidden = o.sigmoid().mul(cell.tanh());
-    return { hidden: projection ? hidden.matmul(projection) : hidden, cell };
+    return { hidden: projection ? hidden.matmulTransposed(projection) : hidden, cell };
   };
 }
 

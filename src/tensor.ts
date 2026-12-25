@@ -1,4 +1,5 @@
 import { axis, broadcast, inferred, numel, offset, project, same, strides, type Shape } from "./shape.js";
+import { multiply, multiplyRows } from "./matrix.js";
 import { rankedIndices } from "./ranking.js";
 import { uniform, normal } from "./random.js";
 
@@ -15,6 +16,9 @@ export type NestedArray = number | NestedArray[];
 type Pullback = (grad: Float64Array, pending?: Float64Array) => Float64Array;
 type Edge = readonly [Tensor, Pullback];
 type Operand = Tensor | number;
+
+const unitDerivative = () => 1;
+const passThrough: Pullback = (g) => g;
 
 let recording = true;
 export function isGradEnabled() {
@@ -74,6 +78,19 @@ function promote(a: DType, b: DType): DType {
   return "int32";
 }
 
+// Exchange adjacent axes, preserving the contiguous suffix of each cell.
+function swapAxes(src: Storage, dst: Storage, rows: number, cols: number, inner: number) {
+  const size = rows * cols * inner;
+  for (let base = 0; base < src.length; base += size) {
+    let from = base;
+    for (let r = 0; r < rows; r++)
+      for (let c = 0; c < cols; c++) {
+        const to = base + (c * rows + r) * inner;
+        for (let i = 0; i < inner; i++) dst[to + i] = src[from++];
+      }
+  }
+}
+
 export class Tensor {
   readonly shape: Shape;
   readonly dtype: DType;
@@ -107,6 +124,12 @@ export class Tensor {
       this.shape = Object.freeze([...shape]);
       this.raw = data as Storage;
       if (numel(shape) !== this.raw.length) throw new RangeError("Storage length differs from tensor size");
+    } else if (ArrayBuffer.isView(data)) {
+      this.shape = Object.freeze([data.length]);
+      this.raw = storage(this.dtype, data.length);
+      if (this.dtype === "bool") {
+        for (let i = 0; i < data.length; i++) this.raw[i] = +(data[i] !== 0);
+      } else this.raw.set(data);
     } else {
       const values: number[] = [];
       this.shape = Object.freeze(unpack(data, values));
@@ -119,6 +142,11 @@ export class Tensor {
   static op(shape: Shape, dtype: DType, values: ArrayLike<number>, edges: Edge[]) {
     const out = storage(dtype, numel(shape));
     out.set(values);
+    return Tensor.fromBuffer(shape, dtype, out, edges);
+  }
+
+  /** @internal Takes ownership of a fresh result in the requested dtype. */
+  static fromBuffer(shape: Shape, dtype: DType, out: Storage, edges: Edge[]) {
     const parents = recording ? edges.filter(([x]) => x.requiresGrad) : [];
     const result = new Tensor(out, { dtype, requiresGrad: !!parents.length }, shape);
     if (parents.length) {
@@ -244,9 +272,23 @@ export class Tensor {
     derivative: (x: number, y: number) => number,
     dtype: DType = this.isFloatingPoint() ? this.dtype : "float32",
   ) {
-    const values = Float64Array.from(this.raw, fn);
-    return Tensor.op(this.shape, dtype, values, [
-      [this, (g) => g.map((v, i) => v * derivative(this.raw[i], values[i]))],
+    const input = this.raw;
+    const track = recording && this.requiresGrad;
+    // Derivatives can depend on the unrounded function result.
+    const values = track ? new Float64Array(input.length) : storage(dtype, input.length);
+    for (let i = 0; i < values.length; i++) values[i] = fn(input[i]);
+    if (!track) return new Tensor(values, { dtype }, this.shape);
+    const out = dtype === "float64" ? values : storage(dtype, values.length);
+    if (out !== values) out.set(values);
+    return Tensor.fromBuffer(this.shape, dtype, out, [
+      [
+        this,
+        (g) => {
+          const grad = new Float64Array(g.length);
+          for (let i = 0; i < g.length; i++) grad[i] = g[i] * derivative(input[i], values[i]);
+          return grad;
+        },
+      ],
     ]);
   }
 
@@ -257,51 +299,111 @@ export class Tensor {
     db: (a: number, b: number) => number,
     dtype?: DType,
   ) {
-    const b =
-      typeof other === "number"
-        ? tensor(other, {
-            dtype: this.isFloatingPoint() ? this.dtype : Number.isInteger(other) ? "int32" : "float32",
-          })
-        : other;
-    const shape = broadcast(this.shape, b.shape);
+    const a = this.raw;
+    if (typeof other === "number") {
+      // Round scalars just as a zero-dimensional tensor of the promoted type would.
+      const type = this.isFloatingPoint() ? this.dtype : Number.isInteger(other) ? "int32" : "float32";
+      const value = type === "float64" ? other : type === "int32" ? other | 0 : Math.fround(other);
+      const resultType = dtype ?? type;
+      const out = storage(resultType, a.length);
+      for (let i = 0; i < a.length; i++) out[i] = fn(a[i], value);
+      if (!recording || !this.requiresGrad || dtype === "bool")
+        return new Tensor(out, { dtype: resultType }, this.shape);
+      return Tensor.fromBuffer(this.shape, resultType, out, [
+        [
+          this,
+          da === unitDerivative
+            ? passThrough
+            : (g) => {
+                const grad = new Float64Array(a.length);
+                for (let i = 0; i < a.length; i++) grad[i] = g[i] * da(a[i], value);
+                return grad;
+              },
+        ],
+      ]);
+    }
+    const b = other.raw;
+    const resultType = dtype ?? promote(this.dtype, other.dtype);
+    const equal = same(this.shape, other.shape);
+    const shape = equal ? this.shape : broadcast(this.shape, other.shape);
+    const out = storage(resultType, equal ? a.length : numel(shape));
+    const track = recording && (this.requiresGrad || other.requiresGrad) && dtype !== "bool";
+    if (equal) {
+      for (let i = 0; i < a.length; i++) out[i] = fn(a[i], b[i]);
+      if (!track) return new Tensor(out, { dtype: resultType }, shape);
+      const pull = (derivative: typeof da): Pullback =>
+        derivative === unitDerivative
+          ? passThrough
+          : (g) => {
+              const grad = new Float64Array(g.length);
+              for (let i = 0; i < g.length; i++) grad[i] = g[i] * derivative(a[i], b[i]);
+              return grad;
+            };
+      return Tensor.fromBuffer(shape, resultType, out, [
+        [this, pull(da)],
+        [other, pull(db)],
+      ]);
+    }
     const left = project(shape, this.shape),
-      right = project(shape, b.shape);
-    const out = new Float64Array(numel(shape));
-    for (let i = 0; i < out.length; i++) out[i] = fn(this.raw[left(i)], b.raw[right(i)]);
-    const pull =
-      (x: Tensor, index: typeof left, derivative: typeof da): Pullback =>
-      (g) => {
-        const grad = new Float64Array(x.numel());
-        for (let i = 0; i < g.length; i++)
-          grad[index(i)] += g[i] * derivative(this.raw[left(i)], b.raw[right(i)]);
+      right = project(shape, other.shape);
+    for (let i = 0; i < out.length; i++) out[i] = fn(a[left(i)], b[right(i)]);
+    if (!track) return new Tensor(out, { dtype: resultType }, shape);
+    const pull = (isLeft: boolean, derivative: typeof da): Pullback => {
+      const length = isLeft ? a.length : b.length;
+      if (derivative === unitDerivative) {
+        if (length === out.length) return passThrough;
+        const index = isLeft ? left : right;
+        return (g) => {
+          const grad = new Float64Array(length);
+          for (let i = 0; i < g.length; i++) grad[index(i)] += g[i];
+          return grad;
+        };
+      }
+      return (g) => {
+        const grad = new Float64Array(length);
+        for (let i = 0; i < g.length; i++) {
+          const l = left(i),
+            r = right(i);
+          grad[isLeft ? l : r] += g[i] * derivative(a[l], b[r]);
+        }
         return grad;
       };
-    return Tensor.op(
-      shape,
-      dtype ?? promote(this.dtype, b.dtype),
-      out,
-      dtype === "bool"
-        ? []
-        : [
-            [this, pull(this, left, da)],
-            [b, pull(b, right, db)],
-          ],
-    );
+    };
+    return Tensor.fromBuffer(shape, resultType, out, [
+      [this, pull(true, da)],
+      [other, pull(false, db)],
+    ]);
   }
 
   add(b: Operand) {
-    return this.binary(
-      b,
-      (x, y) => x + y,
-      () => 1,
-      () => 1,
-    );
+    // Dense and recurrent layers reuse a contiguous bias on every row.
+    if (b instanceof Tensor && b.ndim === 1 && this.ndim > 1 && b.shape[0] === this.shape[this.ndim - 1]) {
+      const input = this.raw,
+        bias = b.raw,
+        width = bias.length;
+      const dtype = promote(this.dtype, b.dtype);
+      const out = storage(dtype, input.length);
+      for (let i = 0; i < input.length; i += width)
+        for (let j = 0; j < width; j++) out[i + j] = input[i + j] + bias[j];
+      return Tensor.fromBuffer(this.shape, dtype, out, [
+        [this, passThrough],
+        [
+          b,
+          (g) => {
+            const grad = new Float64Array(width);
+            for (let i = 0; i < g.length; i += width) for (let j = 0; j < width; j++) grad[j] += g[i + j];
+            return grad;
+          },
+        ],
+      ]);
+    }
+    return this.binary(b, (x, y) => x + y, unitDerivative, unitDerivative);
   }
   sub(b: Operand) {
     return this.binary(
       b,
       (x, y) => x - y,
-      () => 1,
+      unitDerivative,
       () => -1,
     );
   }
@@ -489,9 +591,9 @@ export class Tensor {
 
   /** @internal */
   remap(shape: Shape, index: (i: number) => number) {
-    const out = new Float64Array(numel(shape));
+    const out = storage(this.dtype, numel(shape));
     for (let i = 0; i < out.length; i++) out[i] = this.raw[index(i)];
-    return Tensor.op(shape, this.dtype, out, [
+    return Tensor.fromBuffer(shape, this.dtype, out, [
       [
         this,
         (g, grad = new Float64Array(this.numel())) => {
@@ -505,8 +607,31 @@ export class Tensor {
     const order = dims.map((d) => axis(d, this.ndim));
     if (order.length !== this.ndim || new Set(order).size !== this.ndim)
       throw new RangeError("Invalid permutation");
-    const layout = strides(this.shape);
     const shape = order.map((i) => this.shape[i]);
+    const first = order.findIndex((x, i) => x !== i);
+    if (first < 0) return this.clone();
+    if (
+      order[first] === first + 1 &&
+      order[first + 1] === first &&
+      order.every((x, i) => i <= first + 1 || x === i)
+    ) {
+      const rows = this.shape[first],
+        cols = this.shape[first + 1],
+        inner = numel(this.shape.slice(first + 2));
+      const out = storage(this.dtype, this.numel());
+      swapAxes(this.raw, out, rows, cols, inner);
+      return Tensor.fromBuffer(shape, this.dtype, out, [
+        [
+          this,
+          (g) => {
+            const grad = new Float64Array(g.length);
+            swapAxes(g, grad, cols, rows, inner);
+            return grad;
+          },
+        ],
+      ]);
+    }
+    const layout = strides(this.shape);
     return this.remap(
       shape,
       offset(
@@ -535,8 +660,27 @@ export class Tensor {
       layout = strides(this.shape);
     shape.splice(d, 1);
     const base = i * layout.splice(d, 1)[0];
+    if (d === 0) return this.block(shape, base, numel(shape), numel(shape));
     const address = offset(shape, layout);
     return this.remap(shape, (j) => base + address(j));
+  }
+  // A contiguous block per row covers time-step selection and packed gate slices.
+  private block(shape: Shape, base: number, width: number, stride: number) {
+    const out = storage(this.dtype, numel(shape));
+    for (let i = 0, src = base; i < out.length; i += width, src += stride) {
+      if (width >= 64) out.set(this.raw.subarray(src, src + width), i);
+      else for (let j = 0; j < width; j++) out[i + j] = this.raw[src + j];
+    }
+    return Tensor.fromBuffer(shape, this.dtype, out, [
+      [
+        this,
+        (g, grad = new Float64Array(this.numel())) => {
+          for (let i = 0, dest = base; i < g.length; i += width, dest += stride)
+            for (let j = 0; j < width; j++) grad[dest + j] += g[i + j];
+          return grad;
+        },
+      ],
+    ]);
   }
   slice(dim = 0, start = 0, end?: number, step = 1) {
     const d = axis(dim, this.ndim),
@@ -551,6 +695,7 @@ export class Tensor {
     const base = layout[d] * a;
     layout[d] *= step;
     shape[d] = Math.max(0, Math.ceil((b - a) / step));
+    if (step === 1) return this.block(shape, base, shape[d] * layout[d], n * layout[d]);
     const address = offset(shape, layout);
     return this.remap(shape, (j) => base + address(j));
   }
@@ -564,6 +709,25 @@ export class Tensor {
     for (const i of ids)
       if (!Number.isInteger(i) || i < 0 || i >= width) throw new RangeError("Index out of range");
     shape[d] = ids.length;
+    if (d === 0 && inner > 1) {
+      const out = storage(this.dtype, numel(shape));
+      for (let i = 0; i < ids.length; i++) {
+        const start = ids[i] * inner;
+        out.set(this.raw.subarray(start, start + inner), i * inner);
+      }
+      return Tensor.fromBuffer(shape, this.dtype, out, [
+        [
+          this,
+          (g, grad = new Float64Array(this.numel())) => {
+            for (let i = 0; i < ids.length; i++) {
+              const start = ids[i] * inner;
+              for (let j = 0; j < inner; j++) grad[start + j] += g[i * inner + j];
+            }
+            return grad;
+          },
+        ],
+      ]);
+    }
     return this.remap(
       shape,
       (i) =>
@@ -612,11 +776,20 @@ export class Tensor {
     if (extreme && !count) throw new RangeError("Empty reduction dimension");
     const out = new Float64Array(numel(shape));
     if (extreme) out.fill(kind === "max" ? -Infinity : Infinity);
-    for (let i = 0; i < this.numel(); i++) {
-      const j = index(i),
-        x = this.raw[i];
-      out[j] = kind === "max" ? Math.max(out[j], x) : kind === "min" ? Math.min(out[j], x) : out[j] + x;
-    }
+    const input = this.raw;
+    const contiguous = axes.length > 0 && axes.every((d) => d >= this.ndim - axes.length);
+    if (contiguous && !extreme) {
+      for (let row = 0; row < out.length; row++) {
+        let sum = 0;
+        for (let i = row * count, end = i + count; i < end; i++) sum += input[i];
+        out[row] = sum;
+      }
+    } else
+      for (let i = 0; i < input.length; i++) {
+        const j = index(i),
+          x = input[i];
+        out[j] = kind === "max" ? Math.max(out[j], x) : kind === "min" ? Math.min(out[j], x) : out[j] + x;
+      }
     if (kind === "mean") for (let i = 0; i < out.length; i++) out[i] /= count;
     const dtype =
       kind === "mean" && !this.isFloatingPoint()
@@ -629,6 +802,11 @@ export class Tensor {
         this,
         (g) => {
           const grad = new Float64Array(this.numel());
+          if (contiguous && !extreme) {
+            for (let row = 0; row < g.length; row++)
+              grad.fill(kind === "mean" ? g[row] / count : g[row], row * count, (row + 1) * count);
+            return grad;
+          }
           const ties = new Float64Array(extreme ? out.length : 0);
           if (extreme)
             for (let i = 0; i < grad.length; i++) {
@@ -740,7 +918,12 @@ export class Tensor {
   min(dim?: number, keepdim = false) {
     return dim === undefined ? this.amin() : this.extreme(false, dim, keepdim);
   }
-  private normalize(dim: number, mode: "softmax" | "logSoftmax" | "logsumexp", keepdim = false) {
+  private normalize(
+    dim: number,
+    mode: "softmax" | "logSoftmax" | "logsumexp",
+    keepdim = false,
+    zeroMasked = false,
+  ) {
     const d = axis(dim, Math.max(1, this.ndim)),
       n = this.shape[d] ?? 1;
     const inner = numel(this.shape.slice(d + 1)),
@@ -751,25 +934,37 @@ export class Tensor {
       else shape.splice(d, 1);
     }
     const values = new Float64Array(numel(shape));
-    const probs = new Float64Array(this.numel());
+    const probs =
+      mode === "softmax"
+        ? values
+        : recording && this.requiresGrad
+          ? new Float64Array(this.numel())
+          : undefined;
     const rows = n || mode === "logsumexp" ? outer * inner : 0;
+    let blocked: Uint8Array | undefined;
     // Keep each normalization in double precision, including the shift for large logits.
     for (let row = 0; row < rows; row++) {
       const start = Math.floor(row / inner) * inner * n + (row % inner);
       let max = -Infinity,
         total = 0;
       for (let j = 0; j < n; j++) max = Math.max(max, this.raw[start + j * inner]);
+      // A fully blocked attention row has zero probabilities and zero gradient.
+      if (zeroMasked && max === -Infinity) {
+        if (recording && this.requiresGrad) (blocked ??= new Uint8Array(rows))[row] = 1;
+        continue;
+      }
       for (let j = 0; j < n; j++) {
         const i = start + j * inner;
-        probs[i] = Math.exp(this.raw[i] - max);
-        total += probs[i];
+        const exp = Math.exp(this.raw[i] - max);
+        if (probs) probs[i] = exp;
+        total += exp;
       }
-      const log = Math.log(total);
+      const log = mode === "softmax" ? 0 : Math.log(total);
       if (mode === "logsumexp") values[row] = Number.isFinite(max) ? max + log : max;
       for (let j = 0; j < n; j++) {
         const i = start + j * inner;
-        probs[i] /= total;
-        if (mode !== "logsumexp") values[i] = mode === "softmax" ? probs[i] : this.raw[i] - max - log;
+        if (probs) probs[i] /= total;
+        if (mode === "logSoftmax") values[i] = this.raw[i] - max - log;
       }
     }
     return Tensor.op(shape, this.isFloatingPoint() ? this.dtype : "float32", values, [
@@ -779,26 +974,31 @@ export class Tensor {
           const grad = new Float64Array(this.numel());
           for (let row = 0; row < rows; row++) {
             const start = Math.floor(row / inner) * inner * n + (row % inner);
+            if (blocked?.[row]) continue;
             let sum = 0;
             if (mode !== "logsumexp")
               for (let j = 0; j < n; j++) {
                 const i = start + j * inner;
-                sum += mode === "softmax" ? probs[i] * g[i] : g[i];
+                sum += mode === "softmax" ? probs![i] * g[i] : g[i];
               }
             for (let j = 0; j < n; j++) {
               const i = start + j * inner;
               grad[i] =
                 mode === "logsumexp"
-                  ? probs[i] * g[row]
+                  ? probs![i] * g[row]
                   : mode === "softmax"
-                    ? probs[i] * (g[i] - sum)
-                    : g[i] - probs[i] * sum;
+                    ? probs![i] * (g[i] - sum)
+                    : g[i] - probs![i] * sum;
             }
           }
           return grad;
         },
       ],
     ]);
+  }
+  /** @internal */
+  attentionSoftmax() {
+    return this.normalize(-1, "softmax", false, true);
   }
   logsumexp(dim: number, keepdim = false) {
     return this.normalize(dim, "logsumexp", keepdim);
@@ -811,13 +1011,23 @@ export class Tensor {
   }
 
   matmul(b: Tensor) {
+    return this.product(b, false);
+  }
+
+  /** @internal */
+  matmulTransposed(b: Tensor) {
+    return this.product(b, true);
+  }
+
+  private product(b: Tensor, transposed: boolean) {
     if (!this.ndim || !b.ndim) throw new RangeError("matmul expects vectors or matrices");
     const aVector = this.ndim === 1,
       bVector = b.ndim === 1;
     const m = aVector ? 1 : this.size(-2),
       k = this.size(-1),
-      n = bVector ? 1 : b.size(-1);
-    if (k !== b.size(bVector ? 0 : -2)) throw new RangeError("matmul inner dimensions differ");
+      n = bVector ? 1 : b.size(transposed ? -2 : -1);
+    if (transposed && bVector) throw new RangeError("Expected a matrix");
+    if (k !== b.size(bVector || transposed ? -1 : -2)) throw new RangeError("matmul inner dimensions differ");
     const aBatch = this.shape.slice(0, -2),
       bBatch = b.shape.slice(0, -2);
     const batch = broadcast(aBatch, bBatch);
@@ -825,28 +1035,27 @@ export class Tensor {
       right = project(batch, bBatch);
     const shape = [...batch, ...(aVector ? [] : [m]), ...(bVector ? [] : [n])];
     const batches = numel(batch);
-    // Iterate the contiguous output dimension innermost in all three kernels.
+    // A shared right-hand matrix lets all left batches run as a single matrix.
+    const rows = bBatch.length ? m : batches * m;
+    const loops = bBatch.length ? batches : 1;
+    const a = this.raw,
+      w = b.raw;
     const compute = (mode: "out" | "left" | "right", g?: Float64Array) => {
-      const out = new Float64Array(
-        mode === "out" ? numel(shape) : mode === "left" ? this.numel() : b.numel(),
-      );
-      if (!k || !m || !n) return out;
-      for (let t = 0; t < batches; t++) {
-        const a0 = left(t) * m * k,
-          b0 = right(t) * k * n;
-        for (let i = 0; i < m; i++) {
-          const c = (t * m + i) * n;
-          for (let p = 0; p < k; p++) {
-            const ai = a0 + i * k + p,
-              bi = b0 + p * n;
-            if (mode === "out") {
-              for (let j = 0; j < n; j++) out[c + j] += this.raw[ai] * b.raw[bi + j];
-            } else if (mode === "left") {
-              for (let j = 0; j < n; j++) out[ai] += g![c + j] * b.raw[bi + j];
-            } else {
-              for (let j = 0; j < n; j++) out[bi + j] += this.raw[ai] * g![c + j];
-            }
-          }
+      const out = new Float64Array(mode === "out" ? numel(shape) : mode === "left" ? a.length : w.length);
+      if (!k || !rows || !n) return out;
+      for (let t = 0; t < loops; t++) {
+        const ai = left(t) * m * k,
+          bi = right(t) * k * n,
+          ci = t * rows * n;
+        if (mode === "out") {
+          if (transposed) multiplyRows(a, ai, w, bi, out, ci, rows, n, k);
+          else multiply(a, ai, k, 1, w, bi, out, ci, rows, n, k);
+        } else if (mode === "left") {
+          if (transposed) multiply(g!, ci, n, 1, w, bi, out, ai, rows, k, n);
+          else multiplyRows(g!, ci, w, bi, out, ai, rows, k, n);
+        } else {
+          if (transposed) multiply(g!, ci, 1, n, a, ai, out, bi, n, k, rows);
+          else multiply(a, ai, 1, k, g!, ci, out, bi, k, n, rows);
         }
       }
       return out;
@@ -903,40 +1112,53 @@ export function arange(start: number, end?: number, step = 1, options?: TensorOp
 export function linspace(start: number, end: number, steps: number, options?: TensorOptions) {
   return generate([steps], (i) => (steps === 1 ? start : start + (end - start) * (i / (steps - 1))), options);
 }
-export function cat(xs: readonly Tensor[], dim = 0) {
+function join(xs: readonly Tensor[], dim: number, stack: boolean) {
   if (!xs.length) throw new RangeError("Expected tensors to concatenate");
-  const d = axis(dim, xs[0].ndim);
+  const d = axis(dim, xs[0].ndim + Number(stack));
   const shape = [...xs[0].shape];
-  shape[d] = 0;
+  if (stack) shape.splice(d, 0, xs.length);
+  else shape[d] = 0;
+  let dtype = xs[0].dtype;
   for (const x of xs) {
-    if (x.ndim !== shape.length || x.shape.some((n, i) => i !== d && n !== shape[i]))
-      throw new RangeError("cat shape mismatch");
-    shape[d] += x.shape[d];
+    if (stack) {
+      if (!same(x.shape, xs[0].shape)) throw new RangeError("stack shape mismatch");
+    } else {
+      if (x.ndim !== shape.length || x.shape.some((n, i) => i !== d && n !== shape[i]))
+        throw new RangeError("cat shape mismatch");
+      shape[d] += x.shape[d];
+    }
+    if (x.dtype !== dtype) dtype = promote(dtype, x.dtype);
   }
   const inner = strides(shape)[d],
-    size = shape[d] * inner;
-  const out = new Float64Array(numel(shape));
+    stride = shape[d] * inner;
+  const out = storage(dtype, numel(shape));
   let cursor = 0;
   const edges = xs.map((x): Edge => {
-    const width = x.shape[d] * inner,
+    const width = (stack ? 1 : x.shape[d]) * inner,
       start = cursor;
     cursor += width;
-    const address = (i: number) => Math.floor(i / width) * size + start + (i % width);
-    for (let i = 0; i < x.numel(); i++) out[address(i)] = x.raw[i];
-    return [x, (g) => Float64Array.from(x.raw, (_, i) => g[address(i)])];
+    if (x.numel() && width === x.numel()) out.set(x.raw, start);
+    else
+      for (let i = 0, dst = start; i < x.numel(); i += width, dst += stride)
+        for (let j = 0; j < width; j++) out[dst + j] = x.raw[i + j];
+    return [
+      x,
+      (g) => {
+        if (width === x.numel()) return g.slice(start, start + width);
+        const grad = new Float64Array(x.numel());
+        for (let i = 0, src = start; i < grad.length; i += width, src += stride)
+          for (let j = 0; j < width; j++) grad[i + j] = g[src + j];
+        return grad;
+      },
+    ];
   });
-  return Tensor.op(
-    shape,
-    xs.map((x) => x.dtype).reduce((a, b) => (a === b ? a : promote(a, b))),
-    out,
-    edges,
-  );
+  return Tensor.fromBuffer(shape, dtype, out, edges);
+}
+export function cat(xs: readonly Tensor[], dim = 0) {
+  return join(xs, dim, false);
 }
 export function stack(xs: readonly Tensor[], dim = 0) {
-  return cat(
-    xs.map((x) => x.unsqueeze(dim)),
-    dim,
-  );
+  return join(xs, dim, true);
 }
 export function matmul(a: Tensor, b: Tensor) {
   return a.matmul(b);

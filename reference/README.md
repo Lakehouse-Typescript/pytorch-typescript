@@ -47,3 +47,33 @@ with seed 42 reserves 360 examples for evaluation. TypeScript trains on the
 other 1,437 examples for 25 epochs. Python keeps the evaluation labels,
 compares logits and top-three indices after loading the trained parameters
 and checks for at least 95% accuracy. Temporary files are removed after each run.
+
+## CPU benchmarks
+
+Run `node reference/bench.mjs` after building the checkout. The local benchmark
+measures float32 matrix multiplication, broadcast addition with ReLU and a
+reduction, a dense classifier, convolution, GRU, LSTM and a Transformer encoder.
+Inference runs in evaluation mode with gradient recording disabled. Each
+training step clears gradients, runs the model and loss, backpropagates through
+the input and parameters, and applies AdamW.
+
+To compare against a previous revision, build both versions with the same
+compiler and pass the baseline entry point to the runner.
+
+```sh
+npm run build
+base=$(mktemp -d)
+git archive 86919cd | tar -x -C "$base"
+./node_modules/.bin/tsc -p "$base/tsconfig.json"
+node reference/bench.mjs "$base/dist/index.js"
+```
+
+The runner seeds both builds identically and checks exact agreement on the first
+output, input gradient, parameter gradients and updated weights before timing.
+It warms up each workload, calibrates a shared step count and alternates the
+execution order. Each gain is the baseline median divided by the current
+median across nine samples. Wall time includes scheduling delays. CPU time
+covers the current thread when available and the process on older Node releases.
+
+Use `FILTER='gru|lstm' SAMPLES=15 WARMUP=12` before the command to focus on
+recurrent workloads. Set `VERIFY_ONLY=1` with a baseline for a quick parity check.

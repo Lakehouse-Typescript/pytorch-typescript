@@ -1,4 +1,4 @@
-import { Tensor } from "./tensor.js";
+import { Tensor, isGradEnabled } from "./tensor.js";
 import { numel, same } from "./shape.js";
 
 export type Pair = number | readonly [number, number];
@@ -32,25 +32,36 @@ function windows(x: Tensor, kernel: Pair, options: ConvOptions) {
   if (oh < 1 || ow < 1 || !c || !h || !w) throw new RangeError("Invalid input or kernel size");
   const batch = x.ndim === 4 ? x.size(0) : 1;
   const shape = (channels: number) => [...x.shape.slice(0, -3), channels, oh, ow];
-  function visit(pos: number, fn: (spatial: number, kernel: number) => void) {
-    const y = Math.floor(pos / ow) * sh - ph,
-      z = (pos % ow) * sw - pw;
-    for (let r = 0; r < kh; r++) {
-      const row = y + r * dh;
-      if (row < 0 || row >= h) continue;
-      for (let s = 0; s < kw; s++) {
-        const col = z + s * dw;
-        if (col >= 0 && col < w) fn(row * w + col, r * kw + s);
-      }
-    }
-  }
-  return { batch, c, area: h * w, positions: oh * ow, k: kh * kw, shape, visit };
+  return {
+    batch,
+    c,
+    h,
+    w,
+    kh,
+    kw,
+    sh,
+    sw,
+    ph,
+    pw,
+    dh,
+    dw,
+    oh,
+    ow,
+    area: h * w,
+    positions: oh * ow,
+    k: kh * kw,
+    shape,
+  };
 }
 
 export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOptions = {}) {
   if (weight.ndim !== 4) throw new RangeError("Expected OIHW weights");
   const [channels, inputs, kh, kw] = weight.shape;
-  const { batch, c, area, positions, k, shape, visit } = windows(x, [kh, kw], options);
+  const { batch, c, h, w, sh, sw, ph, pw, dh, dw, oh, ow, area, positions, k, shape } = windows(
+    x,
+    [kh, kw],
+    options,
+  );
   const groups = options.groups ?? 1;
   if (
     !Number.isInteger(groups) ||
@@ -62,6 +73,28 @@ export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOp
   )
     throw new RangeError("Invalid convolution channels");
   const dims = shape(channels);
+  // For each kernel tap, find its valid output rectangle once. Rows within
+  // that rectangle have a constant input stride, including at padded edges.
+  const taps: { src: number; dest: number; tap: number; rows: number; cols: number }[] = [];
+  for (let r = 0; r < kh; r++)
+    for (let s = 0; s < kw; s++) {
+      const y = r * dh - ph,
+        z = s * dw - pw;
+      const top = Math.max(0, Math.ceil(-y / sh)),
+        left = Math.max(0, Math.ceil(-z / sw));
+      const rows = Math.min(oh, Math.ceil((h - y) / sh)) - top;
+      const cols = Math.min(ow, Math.ceil((w - z) / sw)) - left;
+      if (rows > 0 && cols > 0)
+        taps.push({
+          src: (top * sh + y) * w + left * sw + z,
+          dest: top * ow + left,
+          tap: r * kw + s,
+          rows,
+          cols,
+        });
+    }
+  const pixels = x.raw,
+    weights = weight.raw;
   function run(mode: "forward" | "input" | "weight", grad?: Float64Array) {
     const out = new Float64Array(
       mode === "forward" ? numel(dims) : mode === "input" ? x.numel() : weight.numel(),
@@ -69,17 +102,28 @@ export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOp
     for (let n = 0; n < batch; n++)
       for (let oc = 0; oc < channels; oc++) {
         const first = n * c + Math.floor(oc / (channels / groups)) * inputs;
-        for (let p = 0; p < positions; p++) {
-          const i = (n * channels + oc) * positions + p;
-          visit(p, (spatial, kernel) => {
-            for (let ic = 0; ic < inputs; ic++) {
-              const a = (first + ic) * area + spatial,
-                b = (oc * inputs + ic) * k + kernel;
-              if (mode === "forward") out[i] += x.raw[a] * weight.raw[b];
-              else if (mode === "input") out[a] += grad![i] * weight.raw[b];
-              else out[b] += x.raw[a] * grad![i];
+        const plane = (n * channels + oc) * positions;
+        for (let t = 0; t < taps.length; t++) {
+          // Reverse taps for the input gradient to accumulate in ascending output order.
+          const { src, dest, tap, rows, cols } = taps[mode === "input" ? taps.length - 1 - t : t];
+          for (let ic = 0; ic < inputs; ic++) {
+            const wi = (oc * inputs + ic) * k + tap;
+            const coefficient = weights[wi];
+            let a = (first + ic) * area + src,
+              b = plane + dest;
+            if (mode === "forward") {
+              for (let row = 0; row < rows; row++, a += sh * w, b += ow)
+                for (let j = 0, u = a; j < cols; j++, u += sw) out[b + j] += pixels[u] * coefficient;
+            } else if (mode === "input") {
+              for (let row = 0; row < rows; row++, a += sh * w, b += ow)
+                for (let j = 0, u = a; j < cols; j++, u += sw) out[u] += grad![b + j] * coefficient;
+            } else {
+              let total = out[wi];
+              for (let row = 0; row < rows; row++, a += sh * w, b += ow)
+                for (let j = 0, u = a; j < cols; j++, u += sw) total += pixels[u] * grad![b + j];
+              out[wi] = total;
             }
-          });
+          }
         }
       }
     return out;
@@ -92,45 +136,58 @@ export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOp
 }
 
 function pool(x: Tensor, kernel: Pair, options: PoolOptions, max: boolean) {
-  const { c, area, positions, k, shape, visit } = windows(x, kernel, {
-    ...options,
+  const { c, h, w, kh, kw, sh, sw, ph, pw, oh, ow, area, k, shape } = windows(x, kernel, {
     stride: options.stride ?? kernel,
+    padding: options.padding,
   });
-  if (pair(options.padding ?? 0, 0).some((p, i) => p * 2 > pair(kernel)[i]))
-    throw new RangeError("Excessive pooling padding");
+  if (ph * 2 > kh || pw * 2 > kw) throw new RangeError("Excessive pooling padding");
   const dims = shape(c);
-  const out = new Float64Array(numel(dims)),
-    indices = new Int32Array(out.length);
-  for (let i = 0; i < out.length; i++) {
-    const base = Math.floor(i / positions) * area;
-    if (max) out[i] = -Infinity;
-    let count = 0;
-    visit(i % positions, (s) => {
-      const v = x.raw[base + s];
-      if (!max) out[i] += v;
-      else if (!count || v > out[i] || Number.isNaN(v)) {
-        out[i] = v;
-        indices[i] = base + s;
+  const includePad = options.countIncludePad !== false;
+  const out = new Float64Array(numel(dims));
+  const indices = max && x.requiresGrad && isGradEnabled() ? new Int32Array(out.length) : undefined;
+  const pixels = x.raw;
+  function scan(g?: Float64Array, grad?: Float64Array) {
+    for (let i = 0, base = 0; i < out.length; base += area) {
+      for (let r = 0; r < oh; r++) {
+        const y = r * sh - ph,
+          top = Math.max(0, y),
+          bottom = Math.min(y + kh, h);
+        for (let s = 0; s < ow; s++, i++) {
+          const z = s * sw - pw,
+            left = Math.max(0, z),
+            right = Math.min(z + kw, w);
+          const count = includePad ? k : (bottom - top) * (right - left);
+          if (g && grad) {
+            const delta = g[i] / count;
+            for (let row = top; row < bottom; row++)
+              for (let col = left; col < right; col++) grad[base + row * w + col] += delta;
+          } else if (max) {
+            let best = base + top * w + left;
+            for (let row = top; row < bottom; row++)
+              for (let col = left; col < right; col++) {
+                const j = base + row * w + col;
+                if (pixels[j] > pixels[best] || Number.isNaN(pixels[j])) best = j;
+              }
+            out[i] = pixels[best];
+            if (indices) indices[i] = best;
+          } else {
+            let sum = 0;
+            for (let row = top; row < bottom; row++)
+              for (let col = left; col < right; col++) sum += pixels[base + row * w + col];
+            out[i] = sum / count;
+          }
+        }
       }
-      count++;
-    });
-    if (!max) {
-      indices[i] = options.countIncludePad === false ? count : k;
-      out[i] /= indices[i];
     }
   }
+  scan();
   return Tensor.op(dims, x.dtype, out, [
     [
       x,
       (g) => {
         const grad = new Float64Array(x.numel());
-        for (let i = 0; i < g.length; i++) {
-          if (max) grad[indices[i]] += g[i];
-          else
-            visit(i % positions, (s) => {
-              grad[Math.floor(i / positions) * area + s] += g[i] / indices[i];
-            });
-        }
+        if (indices) for (let i = 0; i < g.length; i++) grad[indices[i]] += g[i];
+        else scan(g, grad);
         return grad;
       },
     ],

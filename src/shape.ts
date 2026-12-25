@@ -54,9 +54,33 @@ export function offset(shape: Shape, layout: Shape): (index: number) => number {
   };
 }
 
+const identity = (i: number) => i;
+const scalar = () => 0;
+
 export function project(out: Shape, input: Shape) {
-  if (same(out, input)) return (i: number) => i;
-  if (!input.length) return () => 0;
+  if (same(out, input)) return identity;
+  // Biases, channel scales and reductions commonly project to a single
+  // contiguous run of dimensions. Collapse that run into a flat index.
+  let first = 0,
+    last = input.length - 1;
+  while (first <= last && input[first] === 1) first++;
+  if (first > last) return scalar;
+  while (input[last] === 1) last--;
+  const shift = out.length - input.length;
+  let width = 1;
+  for (let d = first; d <= last; d++) {
+    if (input[d] !== out[d + shift]) {
+      width = -1;
+      break;
+    }
+    width *= input[d];
+  }
+  if (width > 0) {
+    const inner = numel(out.slice(shift + last + 1));
+    if (inner === 1) return (i: number) => i % width;
+    if (first + shift === 0) return (i: number) => Math.floor(i / inner);
+    return (i: number) => Math.floor(i / inner) % width;
+  }
   const layout = strides(input).map((s, d) => (input[d] === 1 ? 0 : s));
   return offset(out, layout);
 }

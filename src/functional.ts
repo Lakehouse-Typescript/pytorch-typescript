@@ -1,4 +1,4 @@
-import { Tensor, rand, zerosLike, where } from "./tensor.js";
+import { Tensor, rand, zerosLike } from "./tensor.js";
 import { same, type Shape } from "./shape.js";
 
 export type Reduction = "none" | "sum" | "mean";
@@ -18,7 +18,7 @@ function reduce(loss: Tensor, reduction: Reduction) {
 export function linear(input: Tensor, weight: Tensor, bias?: Tensor) {
   if (weight.ndim !== 2 || (bias && !same(bias.shape, [weight.size(0)])))
     throw new RangeError("Invalid linear parameters");
-  const out = input.matmul(weight.T);
+  const out = input.matmulTransposed(weight);
   return bias ? out.add(bias) : out;
 }
 export function relu(x: Tensor) {
@@ -155,7 +155,7 @@ export function scaledDotProductAttention(
   options: { isCausal?: boolean; attnMask?: Tensor; dropoutP?: number; scale?: number } = {},
 ) {
   if (key.size(-2) !== value.size(-2)) throw new RangeError("Key and value sequence lengths differ");
-  let scores = query.matmul(key.transpose(-2, -1)).mul(options.scale ?? 1 / Math.sqrt(query.size(-1)));
+  let scores = query.matmulTransposed(key).mul(options.scale ?? 1 / Math.sqrt(query.size(-1)));
   const mask = options.attnMask;
   if (options.isCausal && mask) throw new Error("Choose a causal mask or an explicit mask");
   if (options.isCausal || mask?.dtype === "bool") {
@@ -168,8 +168,6 @@ export function scaledDotProductAttention(
     scores = scores.add(bias);
   } else if (mask) scores = scores.add(mask);
   if (!scores.size(-1)) return scores.matmul(value);
-  const valid = scores.detach().amax(-1, true).ne(-Infinity);
-  const safe = where(valid, scores, 0);
-  return dropout(safe.softmax(-1).mul(valid), options.dropoutP ?? 0).matmul(value);
+  return dropout(scores.attentionSoftmax(), options.dropoutP ?? 0).matmul(value);
 }
 export { conv2d, avgPool2d, maxPool2d } from "./spatial.js";
