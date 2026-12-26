@@ -211,3 +211,24 @@ for (const Layer of [nn.LSTM, nn.RNN, nn.GRU]) {
     assert.throws(() => layer.forwardPadded(seqs[0], [2]), /batched/);
   });
 }
+
+test("packed inference gates match recorded states exactly, including projections and padding", () => {
+  torch.manualSeed(546);
+  for (const dtype of ["float32", "float64"]) {
+    for (const Layer of [nn.GRU, nn.LSTM]) {
+      const options = { dtype, numLayers: 2, batchFirst: true, bidirectional: true };
+      const model =
+        Layer === nn.LSTM ? new Layer(3, 7, { ...options, projSize: 4 }) : new Layer(3, 7, options);
+      const x = randn([3, 5, 3], { dtype });
+      const h = randn([4, 3, model.outputSize / 2], { dtype });
+      const c = randn([4, 3, 7], { dtype });
+      const run = () => model.forwardPadded(x, [3, 5, 1], h, c);
+      const recorded = run();
+      const inference = torch.noGrad(run);
+      for (const key of Object.keys(recorded)) {
+        assert.deepEqual(inference[key].data, recorded[key].data);
+        assert.equal(inference[key].requiresGrad, false);
+      }
+    }
+  }
+});

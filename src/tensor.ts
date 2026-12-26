@@ -12,11 +12,14 @@ export interface RankedValues {
   indices: Tensor;
 }
 export type NestedArray = number | NestedArray[];
-// Sparse scatter operations may write directly into a pending gradient and return it.
+// Single-parent operations may consume grad in place after retained gradients
+// are copied. Sparse scatters may accumulate directly into pending and return it.
 type Pullback = (grad: Float64Array, pending?: Float64Array) => Float64Array;
 type Edge = readonly [Tensor, Pullback];
 type Operand = Tensor | number;
 
+const addValues = (x: number, y: number) => x + y;
+const multiplyValues = (x: number, y: number) => x * y;
 const unitDerivative = () => 1;
 const passThrough: Pullback = (g) => g;
 
@@ -257,12 +260,16 @@ export class Tensor {
         x.grad ??= zeros(x.shape, { dtype: x.dtype });
         for (let i = 0; i < grad.length; i++) x.grad.raw[i] += grad[i];
       }
-      for (const [parent, backward] of x.#parents) {
+      // Only the last edge can take ownership of grad. Earlier edges may
+      // still share the same parent (x + x) or accumulate into separate paths.
+      for (let i = 0; i < x.#parents.length; i++) {
+        const [parent, backward] = x.#parents[i];
         const prior = pending.get(parent);
         const part = backward(grad, prior);
         if (part === prior) continue;
-        if (!prior) pending.set(parent, part === grad ? part.slice() : part);
-        else for (let i = 0; i < prior.length; i++) prior[i] += part[i];
+        if (!prior) {
+          pending.set(parent, part === grad && i + 1 < x.#parents.length ? part.slice() : part);
+        } else for (let i = 0; i < prior.length; i++) prior[i] += part[i];
       }
     }
   }
@@ -284,9 +291,8 @@ export class Tensor {
       [
         this,
         (g) => {
-          const grad = new Float64Array(g.length);
-          for (let i = 0; i < g.length; i++) grad[i] = g[i] * derivative(input[i], values[i]);
-          return grad;
+          for (let i = 0; i < g.length; i++) g[i] *= derivative(input[i], values[i]);
+          return g;
         },
       ],
     ]);
@@ -306,7 +312,9 @@ export class Tensor {
       const value = type === "float64" ? other : type === "int32" ? other | 0 : Math.fround(other);
       const resultType = dtype ?? type;
       const out = storage(resultType, a.length);
-      for (let i = 0; i < a.length; i++) out[i] = fn(a[i], value);
+      if (fn === multiplyValues) {
+        for (let i = 0; i < a.length; i++) out[i] = a[i] * value;
+      } else for (let i = 0; i < a.length; i++) out[i] = fn(a[i], value);
       if (!recording || !this.requiresGrad || dtype === "bool")
         return new Tensor(out, { dtype: resultType }, this.shape);
       return Tensor.fromBuffer(this.shape, resultType, out, [
@@ -315,9 +323,10 @@ export class Tensor {
           da === unitDerivative
             ? passThrough
             : (g) => {
-                const grad = new Float64Array(a.length);
-                for (let i = 0; i < a.length; i++) grad[i] = g[i] * da(a[i], value);
-                return grad;
+                if (fn === multiplyValues) {
+                  for (let i = 0; i < a.length; i++) g[i] *= value;
+                } else for (let i = 0; i < a.length; i++) g[i] *= da(a[i], value);
+                return g;
               },
         ],
       ]);
@@ -329,7 +338,11 @@ export class Tensor {
     const out = storage(resultType, equal ? a.length : numel(shape));
     const track = recording && (this.requiresGrad || other.requiresGrad) && dtype !== "bool";
     if (equal) {
-      for (let i = 0; i < a.length; i++) out[i] = fn(a[i], b[i]);
+      if (fn === addValues) {
+        for (let i = 0; i < a.length; i++) out[i] = a[i] + b[i];
+      } else if (fn === multiplyValues) {
+        for (let i = 0; i < a.length; i++) out[i] = a[i] * b[i];
+      } else for (let i = 0; i < a.length; i++) out[i] = fn(a[i], b[i]);
       if (!track) return new Tensor(out, { dtype: resultType }, shape);
       const pull = (derivative: typeof da): Pullback =>
         derivative === unitDerivative
@@ -397,7 +410,7 @@ export class Tensor {
         ],
       ]);
     }
-    return this.binary(b, (x, y) => x + y, unitDerivative, unitDerivative);
+    return this.binary(b, addValues, unitDerivative, unitDerivative);
   }
   sub(b: Operand) {
     return this.binary(
@@ -410,7 +423,7 @@ export class Tensor {
   mul(b: Operand) {
     return this.binary(
       b,
-      (x, y) => x * y,
+      multiplyValues,
       (_, y) => y,
       (x) => x,
     );
@@ -501,11 +514,19 @@ export class Tensor {
     return this.unary(Math.abs, Math.sign, this.dtype);
   }
   square() {
-    return this.unary(
-      (x) => x * x,
-      (x) => 2 * x,
-      this.dtype === "bool" ? "int32" : this.dtype,
-    );
+    const dtype = this.dtype === "bool" ? "int32" : this.dtype;
+    const input = this.raw;
+    const out = storage(dtype, input.length);
+    for (let i = 0; i < input.length; i++) out[i] = input[i] * input[i];
+    return Tensor.fromBuffer(this.shape, dtype, out, [
+      [
+        this,
+        (g) => {
+          for (let i = 0; i < g.length; i++) g[i] *= 2 * input[i];
+          return g;
+        },
+      ],
+    ]);
   }
   sqrt() {
     return this.unary(Math.sqrt, (_, y) => 0.5 / y);
@@ -535,11 +556,18 @@ export class Tensor {
     );
   }
   relu() {
-    return this.unary(
-      (x) => Math.max(0, x),
-      (x) => +(x > 0),
-      this.dtype,
-    );
+    const input = this.raw;
+    const out = storage(this.dtype, input.length);
+    for (let i = 0; i < input.length; i++) out[i] = Math.max(0, input[i]);
+    return Tensor.fromBuffer(this.shape, this.dtype, out, [
+      [
+        this,
+        (g) => {
+          for (let i = 0; i < g.length; i++) g[i] *= +(input[i] > 0);
+          return g;
+        },
+      ],
+    ]);
   }
   silu() {
     return this.mul(this.sigmoid());

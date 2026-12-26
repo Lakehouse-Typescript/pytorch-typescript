@@ -185,3 +185,38 @@ test("row selection snapshots repeated indices and sums each bias gradient", () 
   assert.deepEqual(bias.grad.toArray(), [6, 9]);
   assert.deepEqual(torch.zeros([4, 0]).add(torch.zeros([0])).shape, [4, 0]);
 });
+
+test("pass-through gradients stay independent on repeated and shared paths", () => {
+  const x = torch.tensor([2, -1], grad);
+  const y = torch.tensor([3, 4], grad);
+  const seed = torch.tensor([2, -3], grad);
+  const doubled = x.add(x).retainGrad();
+  const result = doubled.add(y).add(x.square());
+  for (let i = 1; i <= 2; i++) {
+    result.backward(seed);
+    assert.deepEqual(x.grad.toArray(), [12 * i, 0]);
+    assert.deepEqual(y.grad.toArray(), [2 * i, -3 * i]);
+    assert.deepEqual(doubled.grad.toArray(), [2 * i, -3 * i]);
+    assert.deepEqual(seed.toArray(), [2, -3]);
+  }
+});
+
+test("unary chains preserve retained gradients, seeds and tensor rounding", () => {
+  for (const dtype of ["float32", "float64"]) {
+    const x = torch.tensor([-2, 0, 3], { dtype, requiresGrad: true });
+    const y = x.relu().retainGrad();
+    const z = y.square().mul(0.25).retainGrad();
+    const seed = torch.tensor([1, -2, 4], { dtype });
+    z.tanh().backward(seed);
+    const d = 4 * (1 - Math.tanh(2.25) ** 2);
+    const cast = dtype === "float32" ? Math.fround : (v) => v;
+    assert.deepEqual(z.grad.toArray(), [1, -2, cast(d)]);
+    assert.deepEqual(y.grad.toArray(), [0, 0, cast(1.5 * d)]);
+    assert.deepEqual(x.grad.toArray(), [0, 0, cast(1.5 * d)]);
+    assert.deepEqual(seed.toArray(), [1, -2, 4]);
+  }
+  const mask = torch.tensor([true, false]);
+  assert.equal(mask.relu().dtype, "bool");
+  assert.equal(mask.square().dtype, "int32");
+  assert.deepEqual(torch.tensor([-1, 65536], { dtype: "int32" }).square().toArray(), [1, 0]);
+});

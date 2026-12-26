@@ -1,5 +1,5 @@
 import { Module, Parameter, type FloatType } from "./module.js";
-import { Tensor, rand, zeros, stack, cat, tensor, where } from "./tensor.js";
+import { Tensor, isGradEnabled, rand, zeros, stack, cat, tensor, where } from "./tensor.js";
 import { same, type Shape } from "./shape.js";
 import { dropout, linear } from "./functional.js";
 
@@ -102,6 +102,53 @@ interface Step {
   cell?: Tensor;
 }
 
+// Without a graph we can read the packed gates directly. Round at the same
+// boundaries as the separate tensor operations, including before activations.
+function inferGates(kind: "gru" | "lstm", input: Tensor, recurrent: Tensor, previous: Step): Step {
+  const state = kind === "gru" ? previous.hidden : previous.cell!;
+  const width = state.size(-1);
+  const dtype = state.dtype;
+  const round = dtype === "float32" ? Math.fround : (x: number) => x;
+  const sigmoid = (x: number) => round(1 / (1 + Math.exp(-round(x))));
+  const a = input.raw,
+    b = recurrent.raw,
+    prev = state.raw;
+  const hidden = zeros(state.shape, { dtype });
+
+  if (kind === "gru") {
+    for (let row = 0; row < prev.length; row += width) {
+      for (let j = 0; j < width; j++) {
+        const i = row + j,
+          r = 3 * row + j,
+          z = r + width,
+          n = z + width;
+        const reset = sigmoid(a[r] + b[r]);
+        const update = sigmoid(a[z] + b[z]);
+        const candidate = round(Math.tanh(round(a[n] + round(reset * b[n]))));
+        hidden.raw[i] = candidate + round(update * round(prev[i] - candidate));
+      }
+    }
+    return { hidden };
+  }
+
+  const cell = zeros(state.shape, { dtype });
+  for (let row = 0; row < prev.length; row += width) {
+    for (let j = 0; j < width; j++) {
+      const pos = row + j,
+        i = 4 * row + j,
+        f = i + width,
+        g = f + width,
+        o = g + width;
+      const forget = sigmoid(a[f] + b[f]);
+      const write = sigmoid(a[i] + b[i]);
+      const candidate = round(Math.tanh(round(a[g] + b[g])));
+      cell.raw[pos] = round(forget * prev[pos]) + round(write * candidate);
+      hidden.raw[pos] = sigmoid(a[o] + b[o]) * round(Math.tanh(cell.raw[pos]));
+    }
+  }
+  return { hidden, cell };
+}
+
 // The input projection is independent of the previous state. Sequence modules
 // compute it once for the entire layer, and read the recurrent weights directly in their native layout.
 function transition(kind: Kind, w: RecurrentWeights, activation: "tanh" | "relu") {
@@ -109,6 +156,11 @@ function transition(kind: Kind, w: RecurrentWeights, activation: "tanh" | "relu"
   return (input: Tensor, previous: Step): Step => {
     let h = previous.hidden.matmulTransposed(w.weightHH);
     if (w.biasHH) h = h.add(w.biasHH);
+    if (kind !== "rnn" && !isGradEnabled()) {
+      const next = inferGates(kind, input, h, previous);
+      if (projection) next.hidden = next.hidden.matmulTransposed(projection);
+      return next;
+    }
     if (kind === "gru") {
       const [ir, iz, inn] = input.chunk(3, -1);
       const [hr, hz, hn] = h.chunk(3, -1);
