@@ -71,6 +71,71 @@ export interface CrossEntropyOptions {
   weight?: Tensor;
 }
 
+function reduceClassLoss(loss: Tensor, reduction: Reduction, denominator: number) {
+  if (reduction !== "mean") return reduce(loss, reduction);
+  if (denominator === 0) return loss.sum().mul(0).add(NaN);
+  return loss.sum().div(denominator);
+}
+
+// For hard labels only the selected log probability is needed. Save two
+// statistics per row and recompute probabilities directly into the gradient.
+function classIndexLoss(input: Tensor, target: Tensor, dim: number, ignoreIndex: number, reduction: Reduction) {
+  const classes = input.size(dim);
+  const inner = numel(input.shape.slice(dim + 1));
+  const x = input.raw;
+  const dtype = input.dtype === "float64" ? "float64" : "float32";
+  const rows = target.numel();
+  const values = dtype === "float64" ? new Float64Array(rows) : new Float32Array(rows);
+  const track = isGradEnabled() && input.requiresGrad;
+  const maxima = track ? new Float64Array(rows) : undefined;
+  const totals = track ? new Float64Array(rows) : undefined;
+  // Like gather, snapshot the indices so callers can reuse their target buffer.
+  const ids = track ? target.data : target.raw;
+  const ignored = target.eq(ignoreIndex).raw;
+  let count = 0;
+  for (let row = 0; row < rows; row++) {
+    if (ignored[row] && !track) continue;
+    const id = ids[row];
+    if (!ignored[row] && (!Number.isInteger(id) || id < 0 || id >= classes))
+      throw new RangeError("Index out of range");
+    const start = Math.floor(row / inner) * inner * classes + (row % inner);
+    let max = -Infinity;
+    for (let j = 0; j < classes; j++) max = Math.max(max, x[start + j * inner]);
+    // A zero gradient still propagates NaNs from an undefined softmax.
+    // For finite maxima, ignored rows can skip both exponential passes.
+    if (ignored[row] && Number.isFinite(max)) continue;
+    let total = 0;
+    for (let j = 0; j < classes; j++) total += Math.exp(x[start + j * inner] - max);
+    if (maxima && totals) {
+      maxima[row] = max;
+      totals[row] = total;
+    }
+    if (!ignored[row]) {
+      values[row] = -(x[start + id * inner] - max - Math.log(total));
+      count++;
+    }
+  }
+
+  function backward(g: Float64Array, grad: Float64Array = new Float64Array(x.length)) {
+    for (let row = 0; row < rows; row++) {
+      const start = Math.floor(row / inner) * inner * classes + (row % inner);
+      const total = totals![row];
+      if (total === 0) continue;
+      const max = maxima![row];
+      const id = ids[row];
+      const scale = ignored[row] ? 0 : g[row];
+      for (let j = 0; j < classes; j++) {
+        const i = start + j * inner;
+        const probability = Math.exp(x[i] - max) / total;
+        grad[i] += probability * scale - (j === id ? scale : 0);
+      }
+    }
+    return grad;
+  }
+  const loss = Tensor.fromBuffer(target.shape, dtype, values, [[input, backward]]);
+  return reduceClassLoss(loss, reduction, count);
+}
+
 export function crossEntropy(input: Tensor, target: Tensor, options: CrossEntropyOptions = {}) {
   const { reduction = "mean", ignoreIndex = -100, labelSmoothing: s = 0, weight } = options;
   const dim = input.ndim === 1 ? 0 : 1;
@@ -79,6 +144,8 @@ export function crossEntropy(input: Tensor, target: Tensor, options: CrossEntrop
   if (weight && !same(weight.shape, [classes])) throw new RangeError("Expected one weight per class");
   const shape = [...input.shape];
   shape.splice(dim, 1);
+  if (!weight && !s && same(shape, target.shape))
+    return classIndexLoss(input, target, dim, ignoreIndex, reduction);
   const logP = input.logSoftmax(dim);
   const weights = weight?.reshape(input.shape.map((_, i) => (i === dim ? classes : 1)));
   if (same(input.shape, target.shape)) {
@@ -106,9 +173,7 @@ export function crossEntropy(input: Tensor, target: Tensor, options: CrossEntrop
   const denominator = factors
     ? factors.maskedFill(ignored, 0).sum().item()
     : target.numel() - ignored.sum().item();
-  if (reduction !== "mean") return reduce(loss, reduction);
-  if (denominator === 0) return loss.sum().mul(0).add(NaN);
-  return loss.sum().div(denominator);
+  return reduceClassLoss(loss, reduction, denominator);
 }
 
 export function layerNorm(input: Tensor, normalizedShape: Shape, weight?: Tensor, bias?: Tensor, eps = 1e-5) {

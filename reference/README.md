@@ -52,11 +52,13 @@ and checks for at least 95% accuracy. Temporary files are removed after each run
 
 Run `node reference/bench.mjs` after building the checkout. The local benchmark
 measures float32 matrix multiplication, broadcast addition with ReLU and a
-reduction, a dense classifier, convolution, GRU, LSTM, LayerNorm, causal attention
-and a Transformer encoder.
+reduction, a dense classifier, class-index cross-entropy, convolution, GRU, LSTM,
+LayerNorm, causal attention and a Transformer encoder.
 Inference runs in evaluation mode with gradient recording disabled. Each
 training step clears gradients, runs the model and loss, backpropagates through
-the input and parameters, and applies AdamW.
+the input and parameters, and applies AdamW. The two standalone loss workloads
+(`FILTER=xent`) measure forward or forward plus backward on logits of shape
+[256, 10] and [64, 4096]. They have no parameters or optimizer step.
 
 To compare against a previous revision, build both versions with the same
 compiler and pass the baseline entry point to the runner.

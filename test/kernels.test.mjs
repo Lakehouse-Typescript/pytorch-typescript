@@ -313,3 +313,62 @@ test("LayerNorm adds both gradient paths to a residual in the original order", (
   x.add(F.layerNorm(x, [16])).backward(seed);
   assert.deepEqual(x.grad.data, expected);
 });
+
+test("class-index loss matches logSoftmax and gather across class layouts and reductions", () => {
+  torch.manualSeed(113);
+  for (const dtype of ["float32", "float64"]) {
+    for (const [shape, labels] of [
+      [[5], 3],
+      [[3, 5], [0, 7, 4]],
+      [[2, 5, 2, 2], [[[1, 7], [0, 4]], [[3, 2], [7, 1]]]],
+    ]) {
+      const dim = shape.length === 1 ? 0 : 1;
+      const ids = torch.tensor(labels, { dtype: "int32" });
+      const mask = ids.eq(7);
+      const indices = ids.maskedFill(mask, 0).unsqueeze(dim);
+      const input = torch.randn(shape, { dtype }).mul(30);
+      for (const reduction of ["none", "sum", "mean"]) {
+        const x = input.clone().requiresGrad_();
+        const ref = input.clone().requiresGrad_();
+        const options = { ignoreIndex: 7, reduction };
+        const actual = F.crossEntropy(x, ids, options);
+        const rows = ref.logSoftmax(dim).gather(dim, indices).squeeze(dim).neg().maskedFill(mask, 0);
+        const expected = reduction === "none" ? rows : reduction === "sum"
+          ? rows.sum()
+          : rows.sum().div(ids.numel() - mask.sum().item());
+        assert.deepEqual(actual.shape, expected.shape);
+        assert.deepEqual(actual.data, expected.data);
+        const detached = torch.noGrad(() => F.crossEntropy(x, ids, options));
+        assert.equal(detached.requiresGrad, false);
+        assert.deepEqual(detached.data, expected.data);
+        const seed = torch.randn(actual.shape, { dtype });
+        actual.backward(seed);
+        expected.backward(seed);
+        assert.deepEqual(x.grad.data, ref.grad.data);
+      }
+    }
+  }
+});
+
+test("class-index loss snapshots labels and handles shared inputs, empty batches and invalid ids", () => {
+  const x = torch.tensor([[1e20, 1e20], [0, 0]], grad);
+  const ids = torch.tensor([1, -100]);
+  const loss = F.crossEntropy(x, ids);
+  ids.copy_(torch.tensor([0, 1]));
+  assert.equal(loss.item(), Math.log(2));
+  const shared = x.sum().add(loss);
+  for (let i = 1; i <= 2; i++) {
+    shared.backward();
+    assert.deepEqual(x.grad.toArray(), [[1.5 * i, 0.5 * i], [i, i]]);
+  }
+  x.copy_(torch.zeros(x.shape));
+  assert.throws(() => loss.backward(), /changed/);
+  const empty = torch.zeros([0, 5], grad);
+  const mean = F.crossEntropy(empty, torch.zeros([0]));
+  assert.ok(Number.isNaN(mean.item()));
+  mean.backward();
+  assert.deepEqual(empty.grad.shape, [0, 5]);
+  for (const id of [-1, 0.5, 2, NaN])
+    assert.throws(() => F.crossEntropy(x, torch.tensor([0, id])), /Index out of range/);
+  assert.throws(() => F.crossEntropy(x, ids, { reduction: "bad" }), /Unknown reduction/);
+});

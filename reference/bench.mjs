@@ -39,6 +39,17 @@ const workloads = [
     [64, 64],
     ({ nn }) => new nn.Sequential(new nn.Linear(64, 128), new nn.ReLU(), new nn.Linear(128, 10)),
   ],
+  ...[
+    [256, 10],
+    [64, 4096],
+  ].map(([batch, classes]) => [
+    "xent" + classes,
+    [batch, classes],
+    ({ torch, nn }) => {
+      const target = torch.tensor(Int32Array.from({ length: batch }, (_, i) => (i * 17) % classes));
+      return { forward: (x) => nn.functional.crossEntropy(x, target), parameters: () => [] };
+    },
+  ]),
   ["conv", [2, 8, 16, 16], ({ nn }) => new nn.Conv2d(8, 16, 3, { padding: 1 })],
   ["gru", [32, 8, 8], ({ nn }) => new nn.GRU(8, 32, { batchFirst: true })],
   ["lstm", [8, 16, 16], ({ nn }) => new nn.LSTM(16, 32, { batchFirst: true })],
@@ -68,7 +79,7 @@ function fixture(lib, [name, shape, make], training) {
   const net = make(lib);
   net.train?.(training);
   const params = net.parameters();
-  const optimizer = new optim.AdamW(params, { lr: 0.001 });
+  const optimizer = params.length ? new optim.AdamW(params, { lr: 0.001 }) : null;
   const target = torch.tensor(
     Array.from({ length: shape[0] }, (_, x) => x % 10),
     { dtype: "int32" },
@@ -76,12 +87,14 @@ function fixture(lib, [name, shape, make], training) {
   const infer = () => net.forward(input);
   function step() {
     if (!training) return torch.noGrad(infer);
-    optimizer.zeroGrad();
+    optimizer?.zeroGrad();
     input.zeroGrad();
     const y = infer();
-    const loss = name === "dense" ? nn.functional.crossEntropy(y, target) : y.square().mean();
+    const loss = name === "dense"
+      ? nn.functional.crossEntropy(y, target)
+      : name.startsWith("xent") ? y : y.square().mean();
     loss.backward();
-    optimizer.step();
+    optimizer?.step();
     return y;
   }
   const output = step();
