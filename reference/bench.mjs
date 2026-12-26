@@ -50,6 +50,14 @@ const workloads = [
       return { forward: (x) => nn.functional.crossEntropy(x, target), parameters: () => [] };
     },
   ]),
+  [
+    "bce",
+    [64, 4096],
+    ({ torch, nn }) => {
+      const target = torch.rand([64, 4096]).ge(0.5).to("float32");
+      return { forward: (x) => nn.functional.binaryCrossEntropyWithLogits(x, target), parameters: () => [] };
+    },
+  ],
   ["conv", [2, 8, 16, 16], ({ nn }) => new nn.Conv2d(8, 16, 3, { padding: 1 })],
   ["gru", [32, 8, 8], ({ nn }) => new nn.GRU(8, 32, { batchFirst: true })],
   ["lstm", [8, 16, 16], ({ nn }) => new nn.LSTM(16, 32, { batchFirst: true })],
@@ -100,7 +108,9 @@ function fixture(lib, [name, shape, make], training) {
     const y = infer();
     const loss = name === "dense"
       ? nn.functional.crossEntropy(y, target)
-      : name.startsWith("xent") ? y : y.square().mean();
+      : name === "bce" || name.startsWith("xent")
+        ? y
+        : y.square().mean();
     loss.backward();
     optimizer?.step();
     return y;

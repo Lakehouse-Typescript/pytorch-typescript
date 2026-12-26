@@ -56,9 +56,10 @@ reduction, a dense classifier, class-index cross-entropy, convolution, GRU, LSTM
 BatchNorm, LayerNorm, causal and bidirectional attention and a Transformer encoder.
 Inference runs in evaluation mode with gradient recording disabled. Each
 training step clears gradients, runs the model and loss, backpropagates through
-the input and parameters, and applies AdamW. The two standalone loss workloads
-(`FILTER=xent`) measure forward or forward plus backward on logits of shape
-[256, 10] and [64, 4096]. They have no parameters or optimizer step.
+the input and parameters, and applies AdamW. The standalone loss workloads measure forward
+or forward plus backward without an optimizer step. Use `FILTER=xent` for
+class-index cross-entropy on [256, 10] and [64, 4096] logits, or `FILTER=bce`
+for binary cross-entropy on [64, 4096] logits with independent binary labels.
 
 To compare against a previous revision, build both versions with the same
 compiler and pass the baseline entry point to the runner.

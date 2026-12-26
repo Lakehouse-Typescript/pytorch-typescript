@@ -55,12 +55,52 @@ export function l1Loss(input: Tensor, target: Tensor, reduction: Reduction = "me
 }
 export function binaryCrossEntropyWithLogits(input: Tensor, target: Tensor, reduction: Reduction = "mean") {
   if (!same(input.shape, target.shape)) throw new RangeError("Binary target shape mismatch");
-  return reduce(
-    input
-      .neg()
-      .softplus()
-      .add(input.mul(target.neg().add(1))),
-    reduction,
+  if (reduction !== "none" && reduction !== "sum" && reduction !== "mean")
+    throw new TypeError("Unknown reduction");
+
+  const x = input.raw,
+    y = target.raw;
+  const dtype = input.dtype === "float64" || target.dtype === "float64" ? "float64" : "float32";
+  const size = reduction === "none" ? x.length : 1;
+  const values = dtype === "float64" ? new Float64Array(size) : new Float32Array(size);
+  const slopes = isGradEnabled() && input.requiresGrad ? new Float64Array(x.length) : undefined;
+  let total = 0;
+  for (let i = 0; i < x.length; i++) {
+    // Split off the linear term before rounding. For a confident correct
+    // prediction it vanishes, leaving the small loss and gradient intact.
+    const z = x[i];
+    const linear = z >= 0 ? 1 - y[i] : -y[i];
+    const exp = Math.exp(-Math.abs(z));
+    // Preserve softplus(-z) + z * (1 - y) for nonfinite logits.
+    const loss = Number.isFinite(z)
+      ? z * linear + Math.log1p(exp)
+      : Math.max(0, -z) + z * (1 - y[i]);
+    if (reduction === "none") values[i] = loss;
+    else total += loss;
+    if (slopes) {
+      const tail = exp / (1 + exp);
+      slopes[i] = z >= 0 ? linear - tail : linear + tail;
+    }
+  }
+  if (reduction !== "none") values[0] = reduction === "mean" ? total / x.length : total;
+
+  function pullback(forTarget: boolean) {
+    return (g: Float64Array, pending?: Float64Array) => {
+      const grad = pending ?? new Float64Array(x.length);
+      const scale = reduction === "mean" ? g[0] / x.length : g[0];
+      for (let i = 0; i < x.length; i++) {
+        const upstream = reduction === "none" ? g[i] : scale;
+        grad[i] += upstream * (forTarget ? -x[i] : slopes![i]);
+      }
+      return grad;
+    };
+  }
+  // Saved slopes let callers refill a non-differentiable label buffer.
+  return Tensor.fromBuffer(
+    reduction === "none" ? input.shape : [],
+    dtype,
+    values,
+    target.requiresGrad ? [[input, pullback(false)], [target, pullback(true)]] : [[input, pullback(false)]],
   );
 }
 
