@@ -1,4 +1,4 @@
-import { inferCausalAttention } from "./attention.js";
+import { causalAttention } from "./attention.js";
 import { Tensor, isGradEnabled, rand, zerosLike } from "./tensor.js";
 import { numel, same, type Shape } from "./shape.js";
 
@@ -291,9 +291,8 @@ export function scaledDotProductAttention(
   const mask = options.attnMask;
   if (options.isCausal && mask) throw new Error("Choose a causal mask or an explicit mask");
   const scale = options.scale ?? 1 / Math.sqrt(query.size(-1));
-  const track = isGradEnabled() && (query.requiresGrad || key.requiresGrad || value.requiresGrad);
-  if (options.isCausal && !track && (options.dropoutP ?? 0) === 0 && query.ndim >= 2) {
-    const out = inferCausalAttention(query, key, value, scale);
+  if (options.isCausal && (options.dropoutP ?? 0) === 0 && query.ndim >= 2) {
+    const out = causalAttention(query, key, value, scale);
     if (out) return out;
   }
   let scores = query.matmulTransposed(key).mul(scale);

@@ -266,21 +266,94 @@ test("LayerNorm keeps dtype promotion and rejects a changed input before backwar
   assert.equal(weight.grad, null);
 });
 
-test("causal inference matches recorded attention across partial blocks and unequal lengths", () => {
+function causalMask(rows, cols) {
+  return torch.arange(rows).unsqueeze(1).ge(torch.arange(cols));
+}
+
+test("causal blocks match an explicit mask across partial tiles, batches and unequal lengths", () => {
   torch.manualSeed(928);
   for (const dtype of ["float32", "float64"]) {
     for (const [rows, cols] of [[1, 9], [31, 33], [32, 32], [35, 71], [67, 41], [0, 4], [5, 0]]) {
-      const q = torch.randn([2, 3, rows, 7], { dtype, requiresGrad: true });
-      const k = torch.randn([2, 3, cols, 7], { dtype });
-      const v = torch.randn([2, 3, cols, 5], { dtype });
-      const run = () => F.scaledDotProductAttention(q, k, v, { isCausal: true, scale: -0.31 });
-      const expected = run();
-      const actual = torch.noGrad(run);
-      assert.equal(expected.requiresGrad, true);
-      assert.equal(actual.requiresGrad, false);
-      assert.deepEqual(actual.shape, [2, 3, rows, 5]);
+      const opts = { dtype, requiresGrad: true };
+      const q = torch.randn([2, 3, rows, 7], opts);
+      const k = torch.randn([2, 3, cols, 7], opts);
+      const v = torch.randn([2, 3, cols, 5], opts);
+      const seed = torch.randn([2, 3, rows, 5], { dtype });
+      const scale = -0.31;
+      const expected = F.scaledDotProductAttention(q, k, v, { attnMask: causalMask(rows, cols), scale });
+      expected.backward(seed);
+      const gradients = [q, k, v].map((x) => x.grad.data);
+      for (const x of [q, k, v]) x.zeroGrad();
+      const run = () => F.scaledDotProductAttention(q, k, v, { isCausal: true, scale });
+      const inference = torch.noGrad(run);
+      assert.equal(inference.requiresGrad, false);
+      assert.deepEqual(inference.data, expected.data);
+      const actual = run();
+      assert.deepEqual(actual.shape, seed.shape);
       assert.deepEqual(actual.data, expected.data);
+      actual.backward(seed);
+      assert.deepEqual([q, k, v].map((x) => x.grad.data), gradients);
     }
+  }
+});
+
+test("causal backward handles partial gradients, aliased inputs and repeated calls", () => {
+  torch.manualSeed(132);
+  const x = torch.randn([37, 5], grad);
+  const seed = torch.randn(x.shape, grad);
+  const mask = causalMask(37, 37);
+  for (const ids of [[0, 1, 2], [0, 0, 1], [0, 1, 0], [0, 1, 1], [0, 0, 0]]) {
+    for (let bits = 1; bits < 2 ** (Math.max(...ids) + 1); bits++) {
+      const leaves = [x, x.neg(), x.square()].map((a, i) => a.detach().requiresGrad_(!!(bits & (1 << i))));
+      const [q, k, v] = ids.map((i) => leaves[i]);
+      function run(opts) {
+        for (const a of leaves) a.zeroGrad();
+        const y = F.scaledDotProductAttention(q, k, v, opts).retainGrad();
+        const out = y.add(q.square());
+        out.backward(seed);
+        out.backward(seed.mul(-0.25));
+        return [y, ...leaves].map((a) => a.grad?.data);
+      }
+      assert.deepEqual(run({ isCausal: true }), run({ attnMask: mask }));
+    }
+  }
+});
+
+test("causal recomputation respects input versions and snapshots frozen projections for dV", () => {
+  const q = torch.tensor([[1], [2]]);
+  const k = torch.tensor([[1], [0]]);
+  const v = torch.tensor([[3], [4]], { requiresGrad: true });
+  const run = () => F.scaledDotProductAttention(q, k, v, { isCausal: true });
+  const y = run();
+  const ref = F.scaledDotProductAttention(q, k, v, { attnMask: causalMask(2, 2) });
+  q.copy_(torch.zeros(q.shape));
+  k.copy_(torch.zeros(k.shape));
+  ref.sum().backward();
+  const expected = v.grad.data;
+  v.zeroGrad();
+  y.sum().backward();
+  assert.deepEqual(v.grad.data, expected);
+  v.zeroGrad();
+  q.requiresGrad_();
+  const loss = run().sum();
+  k.copy_(torch.ones(k.shape));
+  assert.throws(() => loss.backward(), /changed after forward/);
+  assert.equal(q.grad, null);
+  assert.equal(v.grad, null);
+});
+
+test("causal backward keeps masked products for nonfinite and overflowing gradients", () => {
+  const q = torch.ones([1, 1], grad);
+  const k = torch.ones([2, 1], grad);
+  const v = torch.tensor([[1], [2]], grad);
+  for (const seed of [Infinity, NaN, Number.MAX_VALUE]) {
+    function run(opts) {
+      for (const x of [q, k, v]) x.zeroGrad();
+      const y = F.scaledDotProductAttention(q, k, v, opts);
+      y.backward(torch.full(y.shape, seed, grad));
+      return [q, k, v].map((x) => x.grad.data);
+    }
+    assert.deepEqual(run({ isCausal: true }), run({ attnMask: causalMask(1, 2) }));
   }
 });
 

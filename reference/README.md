@@ -80,3 +80,24 @@ covers the current thread when available and the process on older Node releases.
 
 Use `FILTER='gru|lstm' SAMPLES=15 WARMUP=12` before the command to focus on
 recurrent workloads. Set `VERIFY_ONLY=1` with a baseline for a quick parity check.
+
+### Causal attention memory
+
+With dropout disabled, causal attention can recompute probabilities in blocks
+of up to 32 query rows during backward. This keeps the saved graph linear in
+sequence length for matching float32 or float64 inputs with equal batch shapes.
+Broadcast batches, mixed types, explicit masks and nonzero dropout use the
+general implementation.
+
+Use the same baseline path as above to compare retained memory and step time.
+
+```sh
+node --expose-gc reference/attention-memory.mjs "$base/dist/index.js"
+FILTER=causal SAMPLES=15 WARMUP=8 node reference/bench.mjs "$base/dist/index.js"
+```
+
+The memory check measures the change in live array buffer bytes after a
+training forward pass and garbage collection. It uses one float32 head of
+width 32 and lengths from 256 to 2,048. It includes the output and saved
+activations, excludes the preallocated inputs and does not measure peak memory.
+The timing benchmark uses eight heads across two batches at length 256.
