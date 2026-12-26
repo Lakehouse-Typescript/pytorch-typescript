@@ -1,10 +1,8 @@
-# pytorch-typescript
+# PyTorch TypeScript — Neural networks in Node.js and browsers
 
-Train neural networks on the CPU in Node.js 20+ and modern browsers. Exchange
-weights with Python PyTorch using SafeTensors. The runtime is written in
-TypeScript and uses JavaScript typed arrays and ES modules.
+Train neural networks on the CPU in TypeScript and exchange model weights with Python PyTorch using SafeTensors. Run the tensor engine on Node.js 20+ and modern browsers with JavaScript typed arrays and ES modules.
 
-[Supported operations](FEATURES.md) · [Training example](examples/train.mjs) ·
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Training example](examples/train.mjs) ·
 [Sequence training](examples/sequence.mjs) · [Streaming](examples/streaming.ts) ·
 [Custom module](examples/classifier.ts) · [Reference checks](reference/README.md) · [Apache 2.0](LICENSE)
 

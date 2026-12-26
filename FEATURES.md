@@ -1,4 +1,6 @@
-# Supported operations
+# PyTorch TypeScript operations
+
+[Quick start](README.md#quick-start) · [pytorch-typescript](README.md)
 
 This independent implementation covers dense CPU training and inference with
 first-order reverse-mode differentiation. The API uses camelCase for methods
@@ -34,8 +36,8 @@ is 1 for sample statistics. Pass 0 for population statistics.
 With a positive divisor, a constant slice has zero standard deviation and
 zero gradient. A single sample with the default correction gives `NaN`.
 The reductions accumulate in float64 before rounding the result. For example,
-the float32 values `[100000000, 100000008]` have population variance 16 even
-though their midpoint cannot be stored in float32.
+the float32 values `[100000000, 100000008]` have population variance 16.
+Float64 preserves the midpoint between these two adjacent float32 values.
 
 ### Ranked values
 
