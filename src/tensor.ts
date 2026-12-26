@@ -1,5 +1,6 @@
 import { axis, broadcast, inferred, numel, offset, project, same, strides, type Shape } from "./shape.js";
 import { multiply, multiplyRows } from "./matrix.js";
+import { expTail } from "./normalization.js";
 import { rankedIndices } from "./ranking.js";
 import { uniform, normal } from "./random.js";
 
@@ -969,6 +970,7 @@ export class Tensor {
           ? new Float64Array(this.numel())
           : undefined;
     const rows = n || mode === "logsumexp" ? outer * inner : 0;
+    const complements = mode === "logSoftmax" && probs ? new Float64Array(rows) : undefined;
     let blocked: Uint8Array | undefined;
     // Keep each normalization in double precision, including the shift for large logits.
     for (let row = 0; row < rows; row++) {
@@ -981,13 +983,20 @@ export class Tensor {
         if (recording && this.requiresGrad) (blocked ??= new Uint8Array(rows))[row] = 1;
         continue;
       }
-      for (let j = 0; j < n; j++) {
-        const i = start + j * inner;
-        const exp = Math.exp(this.raw[i] - max);
-        if (probs) probs[i] = exp;
-        total += exp;
+      let log = 0;
+      if (mode === "softmax") {
+        for (let j = 0; j < n; j++) {
+          const i = start + j * inner;
+          const exp = Math.exp(this.raw[i] - max);
+          values[i] = exp;
+          total += exp;
+        }
+      } else {
+        const tail = expTail(this.raw, start, n, inner, max, probs);
+        total = 1 + tail;
+        log = Math.log1p(tail);
+        if (complements) complements[row] = tail / total;
       }
-      const log = mode === "softmax" ? 0 : Math.log(total);
       if (mode === "logsumexp") values[row] = Number.isFinite(max) ? max + log : max;
       for (let j = 0; j < n; j++) {
         const i = start + j * inner;
@@ -1004,13 +1013,23 @@ export class Tensor {
             const start = Math.floor(row / inner) * inner * n + (row % inner);
             if (blocked?.[row]) continue;
             let sum = 0;
+            let peak = -1;
             if (mode !== "logsumexp")
               for (let j = 0; j < n; j++) {
                 const i = start + j * inner;
-                sum += mode === "softmax" ? probs![i] * g[i] : g[i];
+                if (mode === "softmax") sum += probs![i] * g[i];
+                else if (probs![i] > 0.5 && Number.isFinite(g[i])) peak = i;
+                else sum += g[i];
               }
+            // Separate the dominant class so neither 1 - p nor the sum of
+            // the other upstream gradients is lost to cancellation.
+            if (peak !== -1) {
+              grad[peak] = complements![row] * g[peak] - probs![peak] * sum;
+              sum += g[peak];
+            }
             for (let j = 0; j < n; j++) {
               const i = start + j * inner;
+              if (i === peak) continue;
               grad[i] =
                 mode === "logsumexp"
                   ? probs![i] * g[row]

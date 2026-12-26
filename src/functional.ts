@@ -1,3 +1,4 @@
+import { expTail } from "./normalization.js";
 import { blockedAttention } from "./attention.js";
 import { Tensor, isGradEnabled, rand, zerosLike } from "./tensor.js";
 import { numel, same, type Shape } from "./shape.js";
@@ -125,14 +126,18 @@ function classIndexLoss(input: Tensor, target: Tensor, dim: number, ignoreIndex:
   const x = input.raw;
   const dtype = input.dtype === "float64" ? "float64" : "float32";
   const rows = target.numel();
-  const values = dtype === "float64" ? new Float64Array(rows) : new Float32Array(rows);
+  if (reduction !== "none" && reduction !== "sum" && reduction !== "mean")
+    throw new TypeError("Unknown reduction");
+  const size = reduction === "none" ? rows : 1;
+  const values = dtype === "float64" ? new Float64Array(size) : new Float32Array(size);
+  const round = dtype === "float32" ? Math.fround : (x: number) => x;
   const track = isGradEnabled() && input.requiresGrad;
   const maxima = track ? new Float64Array(rows) : undefined;
-  const totals = track ? new Float64Array(rows) : undefined;
+  const tails = track ? new Float64Array(rows) : undefined;
   // Like gather, snapshot the indices so callers can reuse their target buffer.
   const ids = track ? target.data : target.raw;
   const ignored = target.eq(ignoreIndex).raw;
-  let count = 0;
+  let count = 0, sum = 0;
   for (let row = 0; row < rows; row++) {
     if (ignored[row] && !track) continue;
     const id = ids[row];
@@ -144,36 +149,46 @@ function classIndexLoss(input: Tensor, target: Tensor, dim: number, ignoreIndex:
     // A zero gradient still propagates NaNs from an undefined softmax.
     // For finite maxima, ignored rows can skip both exponential passes.
     if (ignored[row] && Number.isFinite(max)) continue;
-    let total = 0;
-    for (let j = 0; j < classes; j++) total += Math.exp(x[start + j * inner] - max);
-    if (maxima && totals) {
+    const tail = expTail(x, start, classes, inner, max);
+    if (maxima && tails) {
       maxima[row] = max;
-      totals[row] = total;
+      tails[row] = tail;
     }
     if (!ignored[row]) {
-      values[row] = -(x[start + id * inner] - max - Math.log(total));
+      const loss = -(x[start + id * inner] - max - Math.log1p(tail));
+      if (reduction === "none") values[row] = loss;
+      else sum += round(loss);
       count++;
     }
   }
 
+  // Match the rounding of rows.sum().div(count) without allocating row
+  // losses and their gradients for scalar reductions.
+  const denominator = round(count);
+  if (reduction !== "none") values[0] = reduction === "mean" ? round(sum) / denominator : sum;
+
   function backward(g: Float64Array, grad: Float64Array = new Float64Array(x.length)) {
+    const upstream = reduction === "mean" ? g[0] * (count ? 1 / denominator : 0) : g[0];
     for (let row = 0; row < rows; row++) {
       const start = Math.floor(row / inner) * inner * classes + (row % inner);
-      const total = totals![row];
-      if (total === 0) continue;
+      const tail = tails![row];
+      if (ignored[row] && tail === 0) continue;
+      const total = 1 + tail;
       const max = maxima![row];
       const id = ids[row];
-      const scale = ignored[row] ? 0 : g[row];
+      const scale = ignored[row] ? 0 : reduction === "none" ? g[row] : upstream;
       for (let j = 0; j < classes; j++) {
         const i = start + j * inner;
         const probability = Math.exp(x[i] - max) / total;
-        grad[i] += probability * scale - (j === id ? scale : 0);
+        if (j !== id) grad[i] += probability * scale;
+        // When the target dominates, p - 1 can round to zero.
+        else if (probability > 0.5 && Number.isFinite(scale)) grad[i] -= (tail / total) * scale;
+        else grad[i] += probability * scale - scale;
       }
     }
     return grad;
   }
-  const loss = Tensor.fromBuffer(target.shape, dtype, values, [[input, backward]]);
-  return reduceClassLoss(loss, reduction, count);
+  return Tensor.fromBuffer(reduction === "none" ? target.shape : [], dtype, values, [[input, backward]]);
 }
 
 export function crossEntropy(input: Tensor, target: Tensor, options: CrossEntropyOptions = {}) {
