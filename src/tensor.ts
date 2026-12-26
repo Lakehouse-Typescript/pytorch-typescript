@@ -1,4 +1,5 @@
-import { axis, broadcast, inferred, numel, offset, project, same, strides, type Shape } from "./shape.js";
+import { axis, broadcast, inferred, numel, offset, project, reduction, same, strides, type Shape } from "./shape.js";
+import { moments } from "./moments.js";
 import { multiply, multiplyRows } from "./matrix.js";
 import { expTail } from "./normalization.js";
 import { rankedIndices } from "./ranking.js";
@@ -790,17 +791,8 @@ export class Tensor {
   }
 
   private reduce(kind: "sum" | "mean" | "max" | "min", dim?: number | Shape, keepdim = false): Tensor {
-    const dims = typeof dim === "number" ? [dim] : dim;
-    if (!this.ndim && dims?.length === 1) {
-      axis(dims[0], 1);
-      return this.reduce(kind, undefined, keepdim);
-    }
-    const axes = dims?.length ? dims.map((d) => axis(d, this.ndim)) : this.shape.map((_, i) => i);
-    if (new Set(axes).size !== axes.length) throw new RangeError("Repeated reduction dimension");
-    const reduced = this.shape.map((s, i) => (axes.includes(i) ? 1 : s));
-    const shape = keepdim ? reduced : reduced.filter((_, i) => !axes.includes(i));
+    const { axes, reduced, shape, count } = reduction(this.shape, dim, keepdim);
     const index = project(this.shape, reduced);
-    const count = numel(axes.map((i) => this.shape[i]));
     const extreme = kind === "max" || kind === "min";
     if (extreme && !count) throw new RangeError("Empty reduction dimension");
     const out = new Float64Array(numel(shape));
@@ -870,15 +862,22 @@ export class Tensor {
     return this.reduce("min", dim, keepdim);
   }
   variance(dim?: number | Shape, correction = 1, keepdim = false) {
-    const dims = typeof dim === "number" ? [dim] : dim;
-    const n = this.ndim && dims?.length ? numel(dims.map((i) => this.size(i))) : this.numel();
-    return this.sub(this.mean(dim, true))
-      .square()
-      .sum(dim, keepdim)
-      .div(Math.max(0, n - correction));
+    return this.moment("variance", dim, correction, keepdim);
   }
   std(dim?: number | Shape, correction = 1, keepdim = false) {
-    return this.variance(dim, correction, keepdim).sqrt();
+    return this.moment("std", dim, correction, keepdim);
+  }
+  private moment(
+    kind: "variance" | "std",
+    dim: number | Shape | undefined,
+    correction: number,
+    keepdim: boolean,
+  ) {
+    const layout = reduction(this.shape, dim, keepdim);
+    const track = recording && this.requiresGrad;
+    const { values, backward } = moments(this.raw, this.shape, layout, kind, correction, track);
+    const dtype = this.dtype === "float64" ? "float64" : "float32";
+    return Tensor.fromBuffer(layout.shape, dtype, values, [[this, backward]]);
   }
   private rank(dim: number, descending: boolean, k?: number, sorted = true) {
     const { dims, indices } = rankedIndices(this.raw, this.shape, dim, descending, k, sorted);

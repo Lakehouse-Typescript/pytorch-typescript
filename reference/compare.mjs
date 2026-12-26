@@ -26,6 +26,8 @@ const operations = {
   causal: (q, k, v) => F.scaledDotProductAttention(q, k, v, { isCausal: true }),
   gather: (x, ids) => x.gather(1, ids),
   logsumexp: (x) => x.logsumexp(1),
+  variance: (x) => x.variance([0, 2], 0, true),
+  std: (x) => x.std(1),
   softmax: (x) => x.softmax(1),
 };
 let checks = 0;

@@ -17,6 +17,22 @@ export function axis(dim: number, rank: number) {
   return dim < 0 ? dim + rank : dim;
 }
 
+// Normalize dimensions once so all reductions agree on scalars, negative
+// axes, empty dimension lists and the layout of their result.
+export function reduction(input: Shape, dim: number | Shape | undefined, keepdim: boolean) {
+  const dims = typeof dim === "number" ? [dim] : dim;
+  const axes = dims?.length
+    ? dims.map((d) => axis(d, Math.max(1, input.length))).sort((a, b) => a - b)
+    : input.map((_, i) => i);
+  if (new Set(axes).size !== axes.length) throw new RangeError("Repeated reduction dimension");
+  if (!input.length) axes.length = 0;
+  const reduced = input.map((s, i) => (axes.includes(i) ? 1 : s));
+  const shape = keepdim ? reduced : reduced.filter((_, i) => !axes.includes(i));
+  const count = numel(axes.map((i) => input[i]));
+  return { axes, reduced, shape, count };
+}
+export type ReductionLayout = ReturnType<typeof reduction>;
+
 export function same(a: Shape, b: Shape) {
   return a.length === b.length && a.every((n, i) => n === b[i]);
 }

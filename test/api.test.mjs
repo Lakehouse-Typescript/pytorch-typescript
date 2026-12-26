@@ -25,6 +25,8 @@ test("functional tensor API agrees with method calls", () => {
     ["square"],
     ["sum", 0],
     ["mean", -1],
+    ["variance", [0, 1], 0, true],
+    ["std", -1],
     ["amax", 0],
     ["amin", 1],
     ["argmax", 0],

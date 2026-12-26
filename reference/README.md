@@ -30,7 +30,8 @@ The comparison uses fixed seeds and sends identical inputs and upstream
 gradients to each implementation. It checks dtype, shape and every value,
 using absolute and relative tolerances of 1e-5 for float32 and 1e-10 for
 float64. Cases include randomized broadcasting, batched matrix products,
-gather, reductions, spatial layers, ten optimizer updates, and two encoder
+gather, multi-axis variance, standard deviation with constant and varying
+slices, spatial layers, ten optimizer updates, and two encoder
 layers with different normalization orders. Python also reloads the exported
 dense model and checks its outputs exactly.
 

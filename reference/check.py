@@ -117,6 +117,10 @@ with tempfile.TemporaryDirectory() as directory:
             values = torch.randn(2, 7, 4, dtype=dtype)
             tensors[f"{len(cases)}.indices"] = fn(values).indices
             record(op, lambda x: fn(x).values, values)
+        record("variance", lambda x: x.var((0, 2), correction=0, keepdim=True),
+               torch.randn(3, 4, 5, dtype=dtype))
+        record("std", lambda x: x.std(1), torch.randn(2, 5, 3, dtype=dtype))
+        record("std", lambda x: x.std(1), torch.tensor([[1, 1, 1], [-1, 0, 1]], dtype=dtype))
     save_file(model.state_dict(), path / "model.safetensors")
     save_file(tensors, path / "reference.safetensors", metadata={"source": "PyTorch"})
     (path / "cases.json").write_text(json.dumps(cases))

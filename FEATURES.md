@@ -24,6 +24,19 @@ Shape operations materialize contiguous outputs. The `data` getter, `detach()`
 and `stateDict()` return independent snapshots. Use `copy_` to update a leaf,
 then recompute the forward pass. Use `to(dtype)` to cast a tensor.
 
+### Variance and standard deviation
+
+`x.variance(dim, correction, keepdim)` and `x.std(dim, correction, keepdim)`
+also work as `torch.variance(x, ...)` and `torch.std(x, ...)`. Omit `dim` to
+reduce all elements or pass an axis or array of axes. The default correction
+is 1 for sample statistics. Pass 0 for population statistics.
+
+With a positive divisor, a constant slice has zero standard deviation and
+zero gradient. A single sample with the default correction gives `NaN`.
+The reductions accumulate in float64 before rounding the result. For example,
+the float32 values `[100000000, 100000008]` have population variance 16 even
+though their midpoint cannot be stored in float32.
+
 ### Ranked values
 
 `sort(dim, descending)` and `topk(k, dim, largest, sorted)` return

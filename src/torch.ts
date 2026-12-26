@@ -52,6 +52,12 @@ export function sum(x: Tensor, dim?: number | Shape, keepdim = false) {
 export function mean(x: Tensor, dim?: number | Shape, keepdim = false) {
   return x.mean(dim, keepdim);
 }
+export function variance(x: Tensor, dim?: number | Shape, correction = 1, keepdim = false) {
+  return x.variance(dim, correction, keepdim);
+}
+export function std(x: Tensor, dim?: number | Shape, correction = 1, keepdim = false) {
+  return x.std(dim, correction, keepdim);
+}
 export function amax(x: Tensor, dim?: number | Shape, keepdim = false) {
   return x.amax(dim, keepdim);
 }
