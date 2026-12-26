@@ -10,6 +10,10 @@ test("linear handles partial tiles, a single row and zero inner dimensions", () 
   for (const [rows, cols, inner] of [
     [1, 9, 7],
     [3, 7, 5],
+    [4, 4, 4],
+    [5, 6, 7],
+    [6, 9, 5],
+    [11, 7, 10],
     [2, 4, 0],
     [0, 3, 8],
   ]) {
@@ -269,6 +273,108 @@ test("LayerNorm keeps dtype promotion and rejects a changed input before backwar
 function causalMask(rows, cols) {
   return torch.arange(rows).unsqueeze(1).ge(torch.arange(cols));
 }
+
+test("bidirectional attention matches full masks for partial blocks and broadcast padding", () => {
+  torch.manualSeed(251);
+  for (const dtype of ["float32", "float64"]) {
+    const opts = { dtype, requiresGrad: true };
+    const q = torch.randn([2, 3, 35, 7], opts);
+    const k = torch.randn([2, 3, 41, 7], opts);
+    const v = torch.randn([2, 3, 41, 5], opts);
+    const seed = torch.randn([2, 3, 35, 5], { dtype });
+    const keys = torch.arange(41);
+    const perBatch = keys.lt(torch.tensor([0, 37]).reshape(2, 1, 1, 1));
+    const perHead = keys.lt(torch.tensor([41, 1, 29]).reshape(3, 1, 1));
+    const bias = torch.randn(perHead.shape, { dtype }).maskedFill(perHead.eq(0), -Infinity);
+    for (const attnMask of [undefined, keys.ne(3), perBatch, bias]) {
+      // A query-specific mask forces the general implementation.
+      const full = (attnMask ?? torch.ones([41], { dtype: "bool" })).expand([2, 3, 35, 41]);
+      const run = (mask) => F.scaledDotProductAttention(q, k, v, { attnMask: mask, scale: -0.37 });
+      const expected = run(full);
+      expected.backward(seed);
+      const gradients = [q, k, v].map((x) => x.grad.data);
+      for (const x of [q, k, v]) x.zeroGrad();
+      const inference = torch.noGrad(() => run(attnMask));
+      assert.equal(inference.requiresGrad, false);
+      assert.deepEqual(inference.data, expected.data);
+      const actual = run(attnMask);
+      assert.deepEqual(actual.shape, seed.shape);
+      assert.deepEqual(actual.data, expected.data);
+      actual.backward(seed);
+      assert.deepEqual([q, k, v].map((x) => x.grad.data), gradients);
+      for (const x of [q, k, v]) x.zeroGrad();
+    }
+  }
+});
+
+test("unmasked training matches composed operations on both sides of the probability cache limit", () => {
+  torch.manualSeed(165);
+  for (const [rows, cols] of [[33, 65], [513, 1024]]) {
+    const q = torch.randn([rows, 2], { requiresGrad: true });
+    const k = torch.randn([cols, 2], { requiresGrad: true });
+    const v = torch.randn([cols, 3], { requiresGrad: true });
+    const seed = torch.randn([rows, 3]);
+    const expected = q.matmul(k.T).mul(1 / Math.sqrt(2)).softmax(-1).matmul(v);
+    const actual = F.scaledDotProductAttention(q, k, v);
+    assert.deepEqual(actual.data, expected.data);
+    function gradients(y) {
+      for (const x of [q, k, v]) x.zeroGrad();
+      y.backward(seed);
+      y.backward(seed.mul(-0.25));
+      return [q, k, v].map((x) => x.grad.data);
+    }
+    assert.deepEqual(gradients(actual), gradients(expected));
+  }
+});
+
+test("padding recomputation preserves snapshots, version checks and trainable bias gradients", () => {
+  const q = torch.tensor([[1], [2]]);
+  const k = torch.tensor([[2], [1]]);
+  const v = torch.tensor([[3], [4]], { requiresGrad: true });
+  const run = (attnMask) => F.scaledDotProductAttention(q, k, v, { attnMask }).sum();
+  const bias = torch.tensor([0, -Infinity]);
+  const onlyValue = run(bias);
+  bias.copy_(torch.zeros([2]));
+  onlyValue.backward();
+  assert.deepEqual(v.grad.toArray(), [[2], [0]]);
+  v.zeroGrad();
+
+  const trainable = bias.clone().requiresGrad_();
+  run(trainable).backward();
+  assert.ok(trainable.grad.data[0] < 0);
+  assert.ok(trainable.grad.data[1] > 0);
+  v.zeroGrad();
+
+  q.requiresGrad_();
+  const allowed = torch.tensor([false, true]);
+  const saved = run(allowed);
+  allowed.copy_(torch.tensor([true, false]));
+  saved.backward();
+  assert.deepEqual(v.grad.toArray(), [[0], [2]]);
+  q.zeroGrad();
+  v.zeroGrad();
+  const loss = run(bias);
+  bias.copy_(torch.ones([2]));
+  assert.throws(() => loss.backward(), /changed after forward/);
+  assert.equal(q.grad, null);
+  assert.equal(v.grad, null);
+});
+
+test("fully and partially padded batches keep nonfinite gradient behavior", () => {
+  const q = torch.ones([2, 2, 1], grad);
+  const k = torch.ones([2, 3, 1], grad);
+  const v = torch.full([2, 3, 1], 2, grad);
+  const mask = torch.tensor([[[true, false, false]], [[false, false, false]]]);
+  for (const seed of [Infinity, NaN, Number.MAX_VALUE]) {
+    function run(attnMask) {
+      for (const x of [q, k, v]) x.zeroGrad();
+      const y = F.scaledDotProductAttention(q, k, v, { attnMask });
+      y.backward(torch.full(y.shape, seed, grad));
+      return [q, k, v].map((x) => x.grad.data);
+    }
+    assert.deepEqual(run(mask), run(mask.expand([2, 2, 3])));
+  }
+});
 
 test("causal blocks match an explicit mask across partial tiles, batches and unequal lengths", () => {
   torch.manualSeed(928);

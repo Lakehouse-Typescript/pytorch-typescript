@@ -54,18 +54,23 @@ const workloads = [
   ["gru", [32, 8, 8], ({ nn }) => new nn.GRU(8, 32, { batchFirst: true })],
   ["lstm", [8, 16, 16], ({ nn }) => new nn.LSTM(16, 32, { batchFirst: true })],
   ["layernorm", [8, 64, 256], ({ nn }) => new nn.LayerNorm(256)],
-  [
-    "causal",
+  ...["causal", "attention", "padded"].map((name) => [
+    name,
     [2, 4, 256, 32],
     ({ nn, torch }) => {
       const k = torch.randn([2, 4, 256, 32], { requiresGrad: true });
       const v = torch.randn(k.shape, { requiresGrad: true });
+      const options = { isCausal: name === "causal" };
+      if (name === "padded") {
+        const padding = torch.arange(256).ge(torch.tensor([128, 192]).reshape(2, 1, 1, 1));
+        options.attnMask = torch.zeros(padding.shape).maskedFill(padding, -Infinity);
+      }
       return {
-        forward: (x) => nn.functional.scaledDotProductAttention(x, k, v, { isCausal: true }),
+        forward: (x) => nn.functional.scaledDotProductAttention(x, k, v, options),
         parameters: () => [k, v],
       };
     },
-  ],
+  ]),
   [
     "encoder",
     [4, 16, 32],

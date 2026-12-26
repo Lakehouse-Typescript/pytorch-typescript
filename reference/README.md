@@ -53,7 +53,7 @@ and checks for at least 95% accuracy. Temporary files are removed after each run
 Run `node reference/bench.mjs` after building the checkout. The local benchmark
 measures float32 matrix multiplication, broadcast addition with ReLU and a
 reduction, a dense classifier, class-index cross-entropy, convolution, GRU, LSTM,
-LayerNorm, causal attention and a Transformer encoder.
+LayerNorm, causal and bidirectional attention and a Transformer encoder.
 Inference runs in evaluation mode with gradient recording disabled. Each
 training step clears gradients, runs the model and loss, backpropagates through
 the input and parameters, and applies AdamW. The two standalone loss workloads
@@ -81,23 +81,32 @@ covers the current thread when available and the process on older Node releases.
 Use `FILTER='gru|lstm' SAMPLES=15 WARMUP=12` before the command to focus on
 recurrent workloads. Set `VERIFY_ONLY=1` with a baseline for a quick parity check.
 
-### Causal attention memory
+### Attention memory
 
-With dropout disabled, causal attention can recompute probabilities in blocks
-of up to 32 query rows during backward. This keeps the saved graph linear in
-sequence length for matching float32 or float64 inputs with equal batch shapes.
-Broadcast batches, mixed types, explicit masks and nonzero dropout use the
-general implementation.
+With dropout disabled, causal and bidirectional attention can recompute
+probabilities in blocks of up to 32 query rows during backward. For matching
+float32 or float64 inputs with equal batch shapes, this keeps the saved graph
+linear in sequence length for long sequences. Unmasked training saves the
+probabilities when they fit in 4 MiB per attention call. Above that limit it
+recomputes the scores, which can cost extra CPU time.
+
+The blocked path also handles a boolean or same-dtype additive bias shared by
+all query rows, such as a key padding mask of shape `[batch, 1, 1, keys]`.
+It skips trailing masked keys when safe. Query-specific masks, trainable bias,
+broadcast input batches, mixed types and nonzero dropout use the general path.
 
 Use the same baseline path as above to compare retained memory and step time.
 
 ```sh
 node --expose-gc reference/attention-memory.mjs "$base/dist/index.js"
-FILTER=causal SAMPLES=15 WARMUP=8 node reference/bench.mjs "$base/dist/index.js"
+FILTER='causal|attention|padded' SAMPLES=15 WARMUP=8 node reference/bench.mjs "$base/dist/index.js"
 ```
 
 The memory check measures the change in live array buffer bytes after a
 training forward pass and garbage collection. It uses one float32 head of
 width 32 and lengths from 256 to 2,048. It includes the output and saved
 activations, excludes the preallocated inputs and does not measure peak memory.
+The padded memory case uses a boolean mask with 75% of the keys visible.
 The timing benchmark uses eight heads across two batches at length 256.
+The padded timing case gives the batches 128 and 192 visible keys using an
+additive mask, as in a Transformer encoder with key padding.

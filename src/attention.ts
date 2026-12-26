@@ -1,15 +1,55 @@
 import { multiply, multiplyRows } from "./matrix.js";
-import { numel, same } from "./shape.js";
-import { isGradEnabled, type Storage, Tensor } from "./tensor.js";
+import { broadcast, numel, project, same, type Shape } from "./shape.js";
+import { type DType, isGradEnabled, type Storage, Tensor } from "./tensor.js";
 
 function bounded(data: Storage, limit: number) {
   for (let i = 0; i < data.length; i++) if (!(Math.abs(data[i]) <= limit)) return false;
   return true;
 }
 
-// Compute one block of queries at a time. In causal attention the last
-// query in a block determines the prefix needed by both matrix products.
-export function causalAttention(query: Tensor, key: Tensor, value: Tensor, scale: number) {
+// A key padding mask has one bias per key, shared by all query rows.
+// Keep its original batch layout, including heads broadcast by the caller.
+function keyPadding(
+  mask: Tensor,
+  batch: Shape,
+  cols: number,
+  dtype: DType,
+  limit: number,
+  snapshot: boolean,
+) {
+  const layout = mask.shape.slice(0, -2);
+  if (
+    mask.shape.at(-1) !== cols ||
+    (mask.shape.at(-2) ?? 1) !== 1 ||
+    (mask.dtype !== "bool" && mask.dtype !== dtype) ||
+    (isGradEnabled() && mask.requiresGrad) ||
+    !same(broadcast(batch, layout), batch)
+  ) return;
+
+  // The general path snapshots boolean masks when constructing the bias.
+  const boolean = mask.dtype === "bool";
+  const bias = boolean ? new Float32Array(mask.numel()) : snapshot ? mask.data : mask.raw;
+  const lengths = new Uint32Array(numel(layout));
+  for (let i = 0; i < bias.length; i++) {
+    if (boolean) bias[i] = mask.raw[i] ? 0 : -Infinity;
+    if (bias[i] === -Infinity) continue;
+    // An overflowing logit can make even masked probabilities NaN.
+    if (!(Math.abs(bias[i]) <= limit)) return;
+    lengths[Math.floor(i / cols)] = i % cols + 1;
+  }
+  return { bias, lengths, index: project(batch, layout) };
+}
+
+// Compute one block of queries at a time. Both products can skip keys
+// beyond the causal prefix or the final unmasked position in the batch.
+export function blockedAttention(
+  query: Tensor,
+  key: Tensor,
+  value: Tensor,
+  scale: number,
+  causal: boolean,
+  mask?: Tensor,
+) {
   const batch = query.shape.slice(0, -2);
   const [rows, depth] = query.shape.slice(-2);
   const cols = key.size(-2),
@@ -31,56 +71,87 @@ export function causalAttention(query: Tensor, key: Tensor, value: Tensor, scale
   const factor = round(scale);
   // A masked infinity can still produce NaN. Bound depth * Q * K * scale
   // below half the dtype maximum, and rule out zero times a nonfinite value.
-  const limit = Math.cbrt((dtype === "float32" ? 2 ** 126 : 2 ** 1022) / depth);
+  const bound = dtype === "float32" ? 2 ** 126 : 2 ** 1022;
+  const limit = Math.cbrt(bound / depth);
+  const track = isGradEnabled() && (query.requiresGrad || key.requiresGrad || value.requiresGrad);
+  const onlyValue = track && !query.requiresGrad && !key.requiresGrad;
+  const padding = mask && keyPadding(mask, batch, cols, dtype, bound, onlyValue);
   if (
+    (mask && !padding) ||
     !(Math.abs(factor) <= limit) ||
     !bounded(query.raw, limit) ||
     !bounded(key.raw, limit) ||
     !bounded(value.raw, Number.MAX_VALUE)
   ) return;
 
-  const track = isGradEnabled() && (query.requiresGrad || key.requiresGrad || value.requiresGrad);
   // When only V needs gradients, the original graph saves the probabilities
   // and allows Q and K to change. Snapshot those inputs for recomputation.
-  if (track && !query.requiresGrad && !key.requiresGrad) {
+  if (onlyValue) {
     query = query.detach();
     key = key.detach();
   }
 
   const tile = Math.min(32, rows);
-  const prefix = Math.min(rows, cols);
+  const prefix = causal ? Math.min(rows, cols) : cols;
   const batches = numel(batch);
   const shape = [...batch, rows, width];
   const Float = dtype === "float32" ? Float32Array : Float64Array;
   const out = new Float(numel(shape));
+  // Without masked keys to skip, a second Q @ K.T can dominate short
+  // training steps. Cache unrounded probabilities up to 4 MiB per operation.
+  const entries = batches * rows * cols;
+  const cache = track && !causal && !padding && entries <= (4 * 1024 * 1024) / Float64Array.BYTES_PER_ELEMENT
+    ? new Float64Array(entries)
+    : undefined;
 
-  // Scratch belongs to one pass. Backward recomputes each block instead of
-  // retaining a quadratic matrix of probabilities on the autograd graph.
+  // Larger inputs recompute each block using scratch local to one pass.
   function blocks(
     pass: "forward" | "backward" | "fullBackward",
-    visit: (offset: number, source: number, count: number, n: number, p: Float64Array, rounded: Storage) => void,
+    visit: (
+      offset: number, source: number, count: number, n: number,
+      p: Float64Array | undefined, rounded: Storage,
+    ) => void,
   ) {
     const full = pass === "fullBackward";
-    const p = new Float64Array(tile * (full ? cols : prefix));
-    const rounded = dtype === "float32" ? new Float32Array(p.length) : p;
-    // Forward only needs stored probabilities. Backward also needs double
-    // precision probabilities for the softmax derivative, like Tensor.normalize.
-    const probabilities = pass === "forward" ? rounded : p;
+    const size = tile * (full ? cols : prefix);
+    const scratch = cache ? undefined : new Float64Array(size);
+    const cast = dtype === "float32" ? new Float32Array(size) : undefined;
     for (let b = 0; b < batches; b++) {
       const source = b * cols;
+      const index = padding?.index(b) ?? 0;
+      const length = padding ? padding.lengths[index] : cols;
+      if (!length && !full) continue;
       for (let start = 0; start < rows; start += tile) {
         const count = Math.min(tile, rows - start);
         const offset = b * rows + start;
-        const n = full ? cols : Math.min(cols, start + count);
+        const n = full ? cols : causal ? Math.min(cols, start + count) : length;
+        const p = scratch ?? cache!.subarray(offset * cols, (offset + count) * cols);
+        const rounded = cast ?? p;
+        if (cache && pass === "backward") {
+          cast?.set(p);
+          visit(offset, source, count, n, p, rounded);
+          continue;
+        }
+        // Backward needs double precision probabilities for the softmax
+        // derivative, even when the product with V uses float32.
+        const probabilities = pass === "forward" && !cache ? rounded : p;
         p.fill(0, 0, count * n);
+        if (!length) {
+          // A fully blocked row has zero softmax gradient, but dV still
+          // needs the products of zero with a nonfinite upstream gradient.
+          rounded.fill(0, 0, count * n);
+          visit(offset, source, count, n, undefined, rounded);
+          continue;
+        }
         multiplyRows(query.raw, offset * depth, key.raw, source * depth, p, 0, count, n, depth);
         for (let r = 0; r < count; r++) {
           const base = r * n;
-          const end = base + Math.min(n, start + r + 1);
+          const end = base + (causal ? Math.min(n, start + r + 1) : length);
           let max = -Infinity;
           for (let i = base; i < end; i++) {
             // Round the dot product and the scaling separately, just like matmul().mul().
             p[i] = round(round(p[i]) * factor);
+            if (padding) p[i] = round(p[i] + padding.bias[index * cols + i - base]);
             max = Math.max(max, p[i]);
           }
           let sum = 0;
@@ -114,14 +185,14 @@ export function causalAttention(query: Tensor, key: Tensor, value: Tensor, scale
   function backward(g: Float64Array) {
     const [dq, dk, dv] = inputs.map((x, i) => (needsGrad[i] ? new Float64Array(x.numel()) : undefined));
     // A masked zero times an infinite gradient is NaN. Include every key
-    // if g or g @ V.T could be nonfinite, even beyond the causal prefix.
+    // if g or g @ V.T could be nonfinite, even in the skipped suffix.
     const limit = Math.sqrt(2 ** 1022 / width);
-    const full = !bounded(g, limit) || !bounded(value.raw, limit);
+    const full = (causal || !!padding) && (!bounded(g, limit) || !bounded(value.raw, limit));
     const dp = dq || dk ? new Float64Array(tile * (full ? cols : prefix)) : undefined;
     blocks(full ? "fullBackward" : "backward", (offset, source, count, n, p, rounded) => {
       const dest = offset * width;
       if (dv) multiply(rounded, 0, 1, n, g, dest, dv, source * width, n, width, count);
-      if (!dp) return;
+      if (!dp || !p) return;
       dp.fill(0, 0, count * n);
       multiplyRows(g, dest, value.raw, source * width, dp, 0, count, n, width);
       // Reuse dP for d(Q @ K.T), including the derivative of scaling.
@@ -147,5 +218,7 @@ export function causalAttention(query: Tensor, key: Tensor, value: Tensor, scale
     const index = pending.findIndex(([parent]) => parent === x);
     return pending.splice(index, 1)[0][1];
   };
-  return Tensor.fromBuffer(shape, dtype, out, inputs.map((x) => [x, pull(x)]));
+  // Include the additive bias in the same version check as scores.add(mask).
+  const parents = mask && mask.dtype !== "bool" && !onlyValue ? [...inputs, mask] : inputs;
+  return Tensor.fromBuffer(shape, dtype, out, parents.map((x) => [x, pull(x)]));
 }
