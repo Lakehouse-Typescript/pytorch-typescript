@@ -220,3 +220,96 @@ test("unary chains preserve retained gradients, seeds and tensor rounding", () =
   assert.equal(mask.square().dtype, "int32");
   assert.deepEqual(torch.tensor([-1, 65536], { dtype: "int32" }).square().toArray(), [1, 0]);
 });
+
+test("LayerNorm matches composed operations for inference and all three gradients", () => {
+  torch.manualSeed(263);
+  for (const dtype of ["float32", "float64"]) {
+    for (const [shape, suffix] of [
+      [[2, 3, 7], [7]],
+      [[5, 3, 4], [3, 4]],
+      [[3, 1], [1]],
+      [[0, 4], [4]],
+      [[3, 0], [0]],
+    ]) {
+      const opts = { dtype, requiresGrad: true };
+      const x = torch.randn(shape, opts);
+      const w = torch.randn(suffix, opts);
+      const b = torch.randn(suffix, opts);
+      const seed = torch.randn(shape, { dtype });
+      const dims = suffix.map((_, i) => i - suffix.length);
+      const eps = 0.00037;
+      const centered = x.sub(x.mean(dims, true));
+      const expected = centered.div(centered.square().mean(dims, true).add(eps).sqrt()).mul(w).add(b);
+      expected.backward(seed);
+      const gradients = [x, w, b].map((p) => p.grad.data);
+      for (const p of [x, w, b]) p.zeroGrad();
+      const run = () => F.layerNorm(x, suffix, w, b, eps);
+      assert.deepEqual(torch.noGrad(run).data, expected.data);
+      const actual = run();
+      assert.deepEqual(actual.shape, shape);
+      assert.deepEqual(actual.data, expected.data);
+      actual.backward(seed);
+      assert.deepEqual([x, w, b].map((p) => p.grad.data), gradients);
+    }
+  }
+});
+
+test("LayerNorm keeps dtype promotion and rejects a changed input before backward", () => {
+  const x = torch.tensor([[4, 4], [3, 5]], { requiresGrad: true });
+  const weight = torch.ones([2], grad);
+  const y = F.layerNorm(x, [2], weight);
+  assert.equal(y.dtype, "float64");
+  assert.deepEqual(y.toArray()[0], [0, 0]);
+  assert.deepEqual(torch.noGrad(() => F.layerNorm(x, [2])).data, y.to("float32").data);
+  x.copy_(torch.zeros(x.shape));
+  assert.throws(() => y.sum().backward(), /changed after forward/);
+  assert.equal(weight.grad, null);
+});
+
+test("causal inference matches recorded attention across partial blocks and unequal lengths", () => {
+  torch.manualSeed(928);
+  for (const dtype of ["float32", "float64"]) {
+    for (const [rows, cols] of [[1, 9], [31, 33], [32, 32], [35, 71], [67, 41], [0, 4], [5, 0]]) {
+      const q = torch.randn([2, 3, rows, 7], { dtype, requiresGrad: true });
+      const k = torch.randn([2, 3, cols, 7], { dtype });
+      const v = torch.randn([2, 3, cols, 5], { dtype });
+      const run = () => F.scaledDotProductAttention(q, k, v, { isCausal: true, scale: -0.31 });
+      const expected = run();
+      const actual = torch.noGrad(run);
+      assert.equal(expected.requiresGrad, true);
+      assert.equal(actual.requiresGrad, false);
+      assert.deepEqual(actual.shape, [2, 3, rows, 5]);
+      assert.deepEqual(actual.data, expected.data);
+    }
+  }
+});
+
+test("causal inference preserves nonfinite masked products and validates dimensions", () => {
+  const q = torch.tensor([[2]], { requiresGrad: true });
+  const opts = { isCausal: true };
+  for (const [key, value] of [[NaN, 3], [3e38, 1], [1, Infinity]]) {
+    const k = torch.tensor([[1], [key]]);
+    const v = torch.tensor([[2], [value]]);
+    const run = () => F.scaledDotProductAttention(q, k, v, opts);
+    assert.ok(Number.isNaN(run().item()));
+    assert.ok(Number.isNaN(torch.noGrad(run).item()));
+  }
+  const a = torch.ones([2, 3]);
+  const b = torch.ones([2, 4]);
+  assert.throws(() => F.scaledDotProductAttention(a, b, b, opts), /inner dimensions/);
+  assert.throws(() => F.scaledDotProductAttention(a, a, a, { ...opts, attnMask: a }), /Choose/);
+  assert.throws(() => F.scaledDotProductAttention(a, a, a, { ...opts, dropoutP: -1 }), /dropout/);
+});
+
+test("LayerNorm adds both gradient paths to a residual in the original order", () => {
+  torch.manualSeed(9723);
+  const x = torch.randn([2, 11, 16], grad);
+  const seed = torch.randn(x.shape, { dtype: "float64" });
+  const centered = x.sub(x.mean(-1, true));
+  const normalized = centered.div(centered.square().mean(-1, true).add(1e-5).sqrt());
+  x.add(normalized).backward(seed);
+  const expected = x.grad.data;
+  x.zeroGrad();
+  x.add(F.layerNorm(x, [16])).backward(seed);
+  assert.deepEqual(x.grad.data, expected);
+});

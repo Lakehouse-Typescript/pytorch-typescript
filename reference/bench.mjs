@@ -42,6 +42,19 @@ const workloads = [
   ["conv", [2, 8, 16, 16], ({ nn }) => new nn.Conv2d(8, 16, 3, { padding: 1 })],
   ["gru", [32, 8, 8], ({ nn }) => new nn.GRU(8, 32, { batchFirst: true })],
   ["lstm", [8, 16, 16], ({ nn }) => new nn.LSTM(16, 32, { batchFirst: true })],
+  ["layernorm", [8, 64, 256], ({ nn }) => new nn.LayerNorm(256)],
+  [
+    "causal",
+    [2, 4, 256, 32],
+    ({ nn, torch }) => {
+      const k = torch.randn([2, 4, 256, 32], { requiresGrad: true });
+      const v = torch.randn(k.shape, { requiresGrad: true });
+      return {
+        forward: (x) => nn.functional.scaledDotProductAttention(x, k, v, { isCausal: true }),
+        parameters: () => [k, v],
+      };
+    },
+  ],
   [
     "encoder",
     [4, 16, 32],

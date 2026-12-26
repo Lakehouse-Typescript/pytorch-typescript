@@ -52,7 +52,8 @@ and checks for at least 95% accuracy. Temporary files are removed after each run
 
 Run `node reference/bench.mjs` after building the checkout. The local benchmark
 measures float32 matrix multiplication, broadcast addition with ReLU and a
-reduction, a dense classifier, convolution, GRU, LSTM and a Transformer encoder.
+reduction, a dense classifier, convolution, GRU, LSTM, LayerNorm, causal attention
+and a Transformer encoder.
 Inference runs in evaluation mode with gradient recording disabled. Each
 training step clears gradients, runs the model and loss, backpropagates through
 the input and parameters, and applies AdamW.

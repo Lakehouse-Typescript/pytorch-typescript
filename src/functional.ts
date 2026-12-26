@@ -1,5 +1,6 @@
-import { Tensor, rand, zerosLike } from "./tensor.js";
-import { same, type Shape } from "./shape.js";
+import { inferCausalAttention } from "./attention.js";
+import { Tensor, isGradEnabled, rand, zerosLike } from "./tensor.js";
+import { numel, same, type Shape } from "./shape.js";
 
 export type Reduction = "none" | "sum" | "mean";
 function reduce(loss: Tensor, reduction: Reduction) {
@@ -119,9 +120,76 @@ export function layerNorm(input: Tensor, normalizedShape: Shape, weight?: Tensor
   ) {
     throw new RangeError("Invalid normalized shape");
   }
-  const dims = normalizedShape.map((_, i) => input.ndim - normalizedShape.length + i);
-  const centered = input.sub(input.mean(dims, true));
-  const out = centered.div(centered.square().mean(dims, true).add(eps).sqrt());
+  // Each normalized suffix is contiguous. Reuse the output for the centered
+  // values, rounding at the same boundaries as the individual tensor ops.
+  const width = numel(normalizedShape);
+  const dtype = input.dtype === "float64" ? "float64" : "float32";
+  const round = dtype === "float32" ? Math.fround : (x: number) => x;
+  const x = input.raw;
+  const values = dtype === "float32" ? new Float32Array(x.length) : new Float64Array(x.length);
+  const track = isGradEnabled() && input.requiresGrad;
+  const rows = width ? x.length / width : 0;
+  const means = track ? new Float64Array(rows) : undefined;
+  const roots = track ? new Float64Array(rows) : undefined;
+  const epsilon = round(eps);
+  for (let row = 0; row < rows; row++) {
+    const start = row * width,
+      end = start + width;
+    let sum = 0;
+    for (let i = start; i < end; i++) sum += x[i];
+    const mean = round(sum / width);
+    let squares = 0;
+    for (let i = start; i < end; i++) {
+      const centered = round(x[i] - mean);
+      values[i] = centered;
+      squares += round(centered * centered);
+    }
+    const root = Math.sqrt(round(round(squares / width) + epsilon));
+    if (means && roots) {
+      means[row] = mean;
+      roots[row] = root;
+    }
+    const divisor = round(root);
+    for (let i = start; i < end; i++) values[i] /= divisor;
+  }
+
+  // Save just two numbers per row. As in Tensor.sqrt, the derivative uses
+  // the unrounded root, while division uses its stored (rounded) value.
+  function backward(g: Float64Array, pending?: Float64Array) {
+    const grad = pending ?? g;
+    for (let row = 0; row < rows; row++) {
+      const start = row * width,
+        end = start + width;
+      const mean = means![row],
+        root = roots![row],
+        divisor = round(root);
+      let dRoot = 0;
+      for (let i = start; i < end; i++) {
+        const centered = round(x[i] - mean);
+        dRoot += g[i] * (-centered / (divisor * divisor));
+      }
+      const dSquare = (dRoot * (0.5 / root)) / width;
+      let dMean = 0;
+      for (let i = start; i < end; i++) {
+        const centered = round(x[i] - mean);
+        g[i] = g[i] * (1 / divisor) + dSquare * (2 * centered);
+        dMean -= g[i];
+      }
+      // A residual connection may already have contributed to the input.
+      // Accumulate the direct path before the mean path, in graph order.
+      if (pending) for (let i = start; i < end; i++) pending[i] += g[i];
+      const shift = dMean / width;
+      for (let i = start; i < end; i++) grad[i] += shift;
+    }
+    return grad;
+  }
+  if (!isGradEnabled() && weight?.dtype === dtype && bias?.dtype === dtype) {
+    for (let start = 0; start < values.length; start += width)
+      for (let j = 0; j < width; j++)
+        values[start + j] = round(values[start + j] * weight.raw[j]) + bias.raw[j];
+    return new Tensor(values, { dtype }, input.shape);
+  }
+  const out = Tensor.fromBuffer(input.shape, dtype, values, [[input, backward]]);
   return out.mul(weight ?? 1).add(bias ?? 0);
 }
 
@@ -155,9 +223,15 @@ export function scaledDotProductAttention(
   options: { isCausal?: boolean; attnMask?: Tensor; dropoutP?: number; scale?: number } = {},
 ) {
   if (key.size(-2) !== value.size(-2)) throw new RangeError("Key and value sequence lengths differ");
-  let scores = query.matmulTransposed(key).mul(options.scale ?? 1 / Math.sqrt(query.size(-1)));
   const mask = options.attnMask;
   if (options.isCausal && mask) throw new Error("Choose a causal mask or an explicit mask");
+  const scale = options.scale ?? 1 / Math.sqrt(query.size(-1));
+  const track = isGradEnabled() && (query.requiresGrad || key.requiresGrad || value.requiresGrad);
+  if (options.isCausal && !track && (options.dropoutP ?? 0) === 0 && query.ndim >= 2) {
+    const out = inferCausalAttention(query, key, value, scale);
+    if (out) return out;
+  }
+  let scores = query.matmulTransposed(key).mul(scale);
   if (options.isCausal || mask?.dtype === "bool") {
     const allowed = mask?.expand(scores.shape);
     const [rows, cols] = scores.shape.slice(-2);
