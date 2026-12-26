@@ -53,7 +53,7 @@ and checks for at least 95% accuracy. Temporary files are removed after each run
 Run `node reference/bench.mjs` after building the checkout. The local benchmark
 measures float32 matrix multiplication, broadcast addition with ReLU and a
 reduction, a dense classifier, class-index cross-entropy, convolution, GRU, LSTM,
-LayerNorm, causal and bidirectional attention and a Transformer encoder.
+BatchNorm, LayerNorm, causal and bidirectional attention and a Transformer encoder.
 Inference runs in evaluation mode with gradient recording disabled. Each
 training step clears gradients, runs the model and loss, backpropagates through
 the input and parameters, and applies AdamW. The two standalone loss workloads
@@ -80,6 +80,17 @@ covers the current thread when available and the process on older Node releases.
 
 Use `FILTER='gru|lstm' SAMPLES=15 WARMUP=12` before the command to focus on
 recurrent workloads. Set `VERIFY_ONLY=1` with a baseline for a quick parity check.
+
+### Batch normalization
+
+Use `FILTER=batchnorm` to measure BatchNorm1d on [256, 512] and [16, 64, 128]
+and BatchNorm2d on [8, 64, 32, 32]. The comparison also checks the running
+mean, running variance and batch counter after the first step.
+
+For matching float32 or float64 inputs and parameters, training recomputes
+normalized values from the input and per-channel statistics during backward.
+When only the affine parameters require gradients, it saves an input snapshot
+so the caller can reuse the original buffer. Mixed dtypes use the general path.
 
 ### Attention memory
 

@@ -1,7 +1,8 @@
 import { Module, Parameter, type FloatType } from "./module.js";
-import { Tensor, rand, randn, ones, zeros, noGrad } from "./tensor.js";
+import { Tensor, rand, randn, ones, zeros, noGrad, isGradEnabled } from "./tensor.js";
 import { axis, numel, same, type Shape } from "./shape.js";
 import * as F from "./functional.js";
+import { batchMoments, normalizeBatch } from "./batchnorm.js";
 import { pair, type Pair, type ConvOptions, type PoolOptions } from "./spatial.js";
 export * from "./module.js";
 export * as functional from "./functional.js";
@@ -135,12 +136,22 @@ class BatchNorm extends Module {
     const shape = x.shape.map((s, i) => (i === 1 ? s : 1));
     const dims = x.shape.map((_, i) => i).filter((i) => i !== 1);
     const count = numel(dims.map((d) => x.size(d)));
+    const fused =
+      x.numel() > 0 &&
+      x.dtype === this.weight.dtype &&
+      !this.runningMean.requiresGrad &&
+      !this.runningVar.requiresGrad;
+    // Reshape snapshots the channel values for backward. Inference can read them directly.
+    const channel = (t: Tensor) => (fused && !isGradEnabled() ? t : t.reshape(shape));
     let mean: Tensor, variance: Tensor;
     if (this.training) {
       if (count === 1) throw new RangeError("BatchNorm needs more than one value per channel");
       if (!count) return x.clone();
-      mean = x.mean(dims, true);
-      variance = x.sub(mean).square().mean(dims, true);
+      if (fused) ({ mean, variance } = batchMoments(x, count));
+      else {
+        mean = x.mean(dims, true);
+        variance = x.sub(mean).square().mean(dims, true);
+      }
       noGrad(() => {
         const m = this.options.momentum ?? 0.1;
         this.runningMean.copy_(this.runningMean.mul(1 - m).add(mean.flatten().mul(m)));
@@ -150,14 +161,14 @@ class BatchNorm extends Module {
         this.numBatchesTracked.copy_(this.numBatchesTracked.add(1));
       });
     } else {
-      mean = this.runningMean.reshape(shape);
-      variance = this.runningVar.reshape(shape);
+      mean = channel(this.runningMean);
+      variance = channel(this.runningVar);
     }
-    return x
-      .sub(mean)
-      .div(variance.add(this.options.eps ?? 1e-5).sqrt())
-      .mul(this.weight.reshape(shape))
-      .add(this.bias.reshape(shape));
+    const weight = channel(this.weight);
+    const bias = channel(this.bias);
+    const eps = this.options.eps ?? 1e-5;
+    if (fused) return normalizeBatch(x, mean, variance, weight, bias, eps, this.training);
+    return x.sub(mean).div(variance.add(eps).sqrt()).mul(weight).add(bias);
   }
 }
 export class BatchNorm1d extends BatchNorm {

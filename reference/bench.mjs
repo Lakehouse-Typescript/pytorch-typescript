@@ -53,6 +53,9 @@ const workloads = [
   ["conv", [2, 8, 16, 16], ({ nn }) => new nn.Conv2d(8, 16, 3, { padding: 1 })],
   ["gru", [32, 8, 8], ({ nn }) => new nn.GRU(8, 32, { batchFirst: true })],
   ["lstm", [8, 16, 16], ({ nn }) => new nn.LSTM(16, 32, { batchFirst: true })],
+  ["batchnorm1d", [256, 512], ({ nn }) => new nn.BatchNorm1d(512)],
+  ["batchnorm1d-ncl", [16, 64, 128], ({ nn }) => new nn.BatchNorm1d(64)],
+  ["batchnorm2d", [8, 64, 32, 32], ({ nn }) => new nn.BatchNorm2d(64)],
   ["layernorm", [8, 64, 256], ({ nn }) => new nn.LayerNorm(256)],
   ...["causal", "attention", "padded"].map((name) => [
     name,
@@ -104,6 +107,7 @@ function fixture(lib, [name, shape, make], training) {
   }
   const output = step();
   const tensors = training ? [output, input.grad, ...params.map((p) => p.grad), ...params] : [output];
+  if (name.startsWith("batchnorm")) tensors.push(net.runningMean, net.runningVar, net.numBatchesTracked);
   return { step, tensors };
 }
 
