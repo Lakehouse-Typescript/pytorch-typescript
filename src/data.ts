@@ -19,7 +19,7 @@ export class DataLoader implements Iterable<Tensor[]> {
   readonly batchSize: number;
   constructor(
     readonly dataset: TensorDataset,
-    readonly options: { batchSize?: number; shuffle?: boolean; dropLast?: boolean } = {},
+    readonly options: { batchSize?: number; shuffle?: boolean; dropLast?: boolean; signal?: AbortSignal } = {},
   ) {
     this.batchSize = options.batchSize ?? 1;
     if (!Number.isSafeInteger(this.batchSize) || this.batchSize < 1)
@@ -30,14 +30,20 @@ export class DataLoader implements Iterable<Tensor[]> {
     return this.options.dropLast ? Math.floor(batches) : Math.ceil(batches);
   }
   *[Symbol.iterator]() {
-    const indices = Array.from({ length: this.dataset.length }, (_, i) => i);
-    if (this.options.shuffle)
+    const { signal, shuffle } = this.options;
+    signal?.throwIfAborted();
+    const indices = shuffle ? Array.from({ length: this.dataset.length }, (_, i) => i) : undefined;
+    if (indices)
       for (let i = indices.length - 1; i > 0; i--) {
         const j = Math.floor(uniform() * (i + 1));
         [indices[i], indices[j]] = [indices[j], indices[i]];
       }
     for (let i = 0; i < this.length; i++) {
-      const ids = tensor(indices.slice(i * this.batchSize, (i + 1) * this.batchSize), { dtype: "int32" });
+      signal?.throwIfAborted();
+      const start = i * this.batchSize;
+      const end = Math.min(start + this.batchSize, this.dataset.length);
+      const batch = indices ? indices.slice(start, end) : Array.from({ length: end - start }, (_, j) => start + j);
+      const ids = tensor(batch, { dtype: "int32" });
       yield this.dataset.tensors.map((t) => t.indexSelect(0, ids));
     }
   }

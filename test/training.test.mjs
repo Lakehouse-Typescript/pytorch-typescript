@@ -340,3 +340,17 @@ test("epoch checkpoint replays shuffled batches and dropout", () => {
   );
   assert.throws(() => torch.setRngState(-1));
 });
+
+test("sequential batches stop with the caller's reason", () => {
+  const controller = new AbortController();
+  const dataset = new data.TensorDataset(torch.arange(5));
+  const batches = new data.DataLoader(dataset, { batchSize: 2, signal: controller.signal });
+  const cursor = batches[Symbol.iterator]();
+  assert.deepEqual(cursor.next().value[0].toArray(), [0, 1]);
+  const reason = new Error("training finished");
+  controller.abort(reason);
+  assert.throws(() => cursor.next(), error => error === reason);
+  assert.throws(() => Array.from(batches), error => error === reason);
+  assert.deepEqual(Array.from(new data.DataLoader(dataset, { batchSize: 2 }), ([x]) => x.toArray()),
+    [[0, 1], [2, 3], [4]]);
+});

@@ -149,6 +149,13 @@ and optimizer with the same parameter order, load both dictionaries, then call
 `torch.setRngState(savedState)` before starting the next epoch. This restores the
 random sequence used by dropout and shuffled batches.
 
+## Stop between training batches
+
+Pass `{ batchSize: 32, signal }` to `new data.DataLoader(dataset, options)`.
+The iterator checks the signal before the first batch and between batches,
+then throws the caller's reason on cancellation. Sequential loading allocates
+indices for one batch at a time. Shuffled loading keeps a full permutation.
+
 ## Development
 
 ```sh
