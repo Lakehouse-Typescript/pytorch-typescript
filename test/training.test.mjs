@@ -354,3 +354,20 @@ test("sequential batches stop with the caller's reason", () => {
   assert.deepEqual(Array.from(new data.DataLoader(dataset, { batchSize: 2 }), ([x]) => x.toArray()),
     [[0, 1], [2, 3], [4]]);
 });
+
+test("an epoch can stop independently of other iterators and the loader", () => {
+  const scope = new AbortController();
+  const epoch = new AbortController();
+  const dataset = new data.TensorDataset(torch.arange(3));
+  const loader = new data.DataLoader(dataset, { signal: scope.signal });
+  const first = loader.batches({ signal: epoch.signal });
+  const second = loader.batches();
+  assert.deepEqual(first.next().value[0].toArray(), [0]);
+  epoch.abort(new Error("end of epoch"));
+  assert.throws(() => first.next(), (error) => error === epoch.signal.reason);
+  assert.deepEqual(second.next().value[0].toArray(), [0]);
+  assert.equal(Array.from(loader).length, 3);
+  scope.abort(new Error("end of training"));
+  assert.throws(() => second.next(), (error) => error === scope.signal.reason);
+  assert.throws(() => Array.from(loader), (error) => error === scope.signal.reason);
+});

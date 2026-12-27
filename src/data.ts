@@ -15,11 +15,18 @@ export class TensorDataset {
   }
 }
 
+export interface DataLoaderOptions {
+  batchSize?: number;
+  shuffle?: boolean;
+  dropLast?: boolean;
+  signal?: AbortSignal;
+}
+
 export class DataLoader implements Iterable<Tensor[]> {
   readonly batchSize: number;
   constructor(
     readonly dataset: TensorDataset,
-    readonly options: { batchSize?: number; shuffle?: boolean; dropLast?: boolean; signal?: AbortSignal } = {},
+    readonly options: DataLoaderOptions = {},
   ) {
     this.batchSize = options.batchSize ?? 1;
     if (!Number.isSafeInteger(this.batchSize) || this.batchSize < 1)
@@ -29,8 +36,13 @@ export class DataLoader implements Iterable<Tensor[]> {
     const batches = this.dataset.length / this.batchSize;
     return this.options.dropLast ? Math.floor(batches) : Math.ceil(batches);
   }
-  *[Symbol.iterator]() {
-    const { signal, shuffle } = this.options;
+  [Symbol.iterator]() {
+    return this.batches();
+  }
+  /** Iterate one epoch with an optional cancellation scope of its own. */
+  *batches({ signal: epoch }: { signal?: AbortSignal } = {}) {
+    const { signal: lifetime, shuffle } = this.options;
+    const signal = lifetime && epoch ? AbortSignal.any([lifetime, epoch]) : lifetime ?? epoch;
     signal?.throwIfAborted();
     const indices = shuffle ? Array.from({ length: this.dataset.length }, (_, i) => i) : undefined;
     if (indices)
