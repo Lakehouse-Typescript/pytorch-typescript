@@ -95,7 +95,11 @@ import { torch } from "pytorch-typescript";
 
 const x = torch.tensor([2, 3], { requiresGrad: true });
 x.square().sum().backward();
-console.log(x.grad.toArray()); // [4, 6]
+console.log(x.grad?.toArray()); // [4, 6]
+
+x.zeroGrad();
+x.sum().backward();
+console.log(x.grad?.toArray()); // [1, 1]
 ```
 
 Gradients accumulate on leaves. Call `zeroGrad()` before each independent
