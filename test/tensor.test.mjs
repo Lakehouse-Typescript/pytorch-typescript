@@ -266,3 +266,23 @@ test("scalar dimension aliases and zero inner dimension gradients", () => {
   assert.deepEqual(a.grad.shape, a.shape);
   assert.deepEqual(b.grad.shape, b.shape);
 });
+
+test("int32 multiplication preserves low bits across scalar, tensor and broadcast paths", () => {
+  const dtype = { dtype: "int32" };
+  const x = tensor([2147483647, -2147483647], dtype);
+  assert.deepEqual(x.square().toArray(), [1, 1]);
+  assert.deepEqual(x.mul(x).toArray(), [1, 1]);
+  assert.deepEqual(x.mul(2147483647).toArray(), [1, -1]);
+  assert.deepEqual(x.mul(tensor([[2147483647], [-2147483647]], dtype)).toArray(), [[1, -1], [-1, 1]]);
+  assert.equal(x.mul(0.5).dtype, "float32");
+  assert.equal(x.mul(tensor(0.5, { dtype: "float64" })).toArray()[0], 1073741823.5);
+});
+
+test("division preserves finite denominator gradients at extreme scales", () => {
+  for (const value of [1e200, 1e-200]) {
+    const x = tensor([value], grad);
+    const y = tensor([value], grad);
+    x.div(y).backward();
+    assert.equal(y.grad.item(), -1 / value);
+  }
+});

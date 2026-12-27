@@ -314,7 +314,9 @@ export class Tensor {
       const value = type === "float64" ? other : type === "int32" ? other | 0 : Math.fround(other);
       const resultType = dtype ?? type;
       const out = storage(resultType, a.length);
-      if (fn === multiplyValues) {
+      if (fn === multiplyValues && resultType === "int32") {
+        for (let i = 0; i < a.length; i++) out[i] = Math.imul(a[i], value);
+      } else if (fn === multiplyValues) {
         for (let i = 0; i < a.length; i++) out[i] = a[i] * value;
       } else for (let i = 0; i < a.length; i++) out[i] = fn(a[i], value);
       if (!recording || !this.requiresGrad || dtype === "bool")
@@ -342,6 +344,8 @@ export class Tensor {
     if (equal) {
       if (fn === addValues) {
         for (let i = 0; i < a.length; i++) out[i] = a[i] + b[i];
+      } else if (fn === multiplyValues && resultType === "int32") {
+        for (let i = 0; i < a.length; i++) out[i] = Math.imul(a[i], b[i]);
       } else if (fn === multiplyValues) {
         for (let i = 0; i < a.length; i++) out[i] = a[i] * b[i];
       } else for (let i = 0; i < a.length; i++) out[i] = fn(a[i], b[i]);
@@ -361,7 +365,8 @@ export class Tensor {
     }
     const left = project(shape, this.shape),
       right = project(shape, other.shape);
-    for (let i = 0; i < out.length; i++) out[i] = fn(a[left(i)], b[right(i)]);
+    const apply = fn === multiplyValues && resultType === "int32" ? Math.imul : fn;
+    for (let i = 0; i < out.length; i++) out[i] = apply(a[left(i)], b[right(i)]);
     if (!track) return new Tensor(out, { dtype: resultType }, shape);
     const pull = (isLeft: boolean, derivative: typeof da): Pullback => {
       const length = isLeft ? a.length : b.length;
@@ -436,7 +441,11 @@ export class Tensor {
       b,
       (x, y) => x / y,
       (_, y) => 1 / y,
-      (x, y) => -x / (y * y),
+      (x, y) => {
+        const square = y * y;
+        // Keep the rounding used by fused normalization on the ordinary path.
+        return Number.isFinite(square) && square >= 2 ** -1022 ? -x / square : -(x / y) / y;
+      },
       dtype === "int32" ? "float32" : dtype,
     );
   }
@@ -519,7 +528,9 @@ export class Tensor {
     const dtype = this.dtype === "bool" ? "int32" : this.dtype;
     const input = this.raw;
     const out = storage(dtype, input.length);
-    for (let i = 0; i < input.length; i++) out[i] = input[i] * input[i];
+    if (dtype === "int32") {
+      for (let i = 0; i < input.length; i++) out[i] = Math.imul(input[i], input[i]);
+    } else for (let i = 0; i < input.length; i++) out[i] = input[i] * input[i];
     return Tensor.fromBuffer(this.shape, dtype, out, [
       [
         this,
