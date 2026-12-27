@@ -11,7 +11,7 @@ and options, arrays for shapes, and `forward` for module calls.
 | Task | API |
 | --- | --- |
 | Create | `tensor`, `zeros`, `ones`, `zerosLike`, `onesLike`, `full`, `eye`, `arange`, `linspace`, `rand`, `randn` |
-| Inspect | `shape`, `dtype`, `device`, `ndim`, `size`, `numel`, `item`, `data`, `toArray`, `allclose` |
+| Inspect | `shape`, `dtype`, `device`, `ndim`, `size`, `numel`, `item`, `get`, `data`, `toArray`, `allclose` |
 | Change shape | `reshape`, `flatten`, `squeeze`, `unsqueeze`, `expand`, `permute`, `transpose`, `T` |
 | Select and combine | `slice`, `select`, `gather`, `indexSelect`, `where`, `maskedFill`, `cat`, `stack`, `chunk` |
 | Calculate | `add`, `sub`, `mul`, `div`, `pow`, `neg`, `abs`, `square`, `sqrt`, `exp`, `log`, `log1p`, `sin`, `cos`, `clamp`, `matmul` |
@@ -25,6 +25,10 @@ int32 for class indices and bool for masks. Boolean tensors expose 0 and 1.
 Shape operations materialize contiguous outputs. The `data` getter, `detach()`
 and `stateDict()` return independent snapshots. Use `copy_` to update a leaf,
 then recompute the forward pass. Use `to(dtype)` to cast a tensor.
+
+`get(...indices)` reads one number with one integer per axis. Index from zero
+or use negative positions to count from the end. Call `get()` for a scalar
+or `item()` for a tensor of any shape with exactly one element.
 
 ### Variance and standard deviation
 

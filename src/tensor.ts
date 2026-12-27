@@ -196,6 +196,14 @@ export class Tensor {
     if (this.numel() !== 1) throw new RangeError("item() requires exactly one element");
     return this.raw[0];
   }
+  /** Read one value by logical coordinates, including negative indices. */
+  get(...indices: number[]): number {
+    if (indices.length !== this.ndim) throw new RangeError(`Expected ${this.ndim} indices`);
+    let position = 0;
+    for (let d = 0; d < this.ndim; d++)
+      position = position * this.shape[d] + axis(indices[d], this.shape[d]);
+    return this.raw[position];
+  }
   toArray(): NestedArray {
     let i = 0;
     const visit = (d: number): NestedArray =>

@@ -22,6 +22,20 @@ test("scalar, ragged and empty tensors", () => {
   assert.throws(() => ones([1], { dtype: "int32", requiresGrad: true }));
 });
 
+test("get reads one logical coordinate and leaves gradient tracking intact", () => {
+  const x = tensor([[1, 2, 3], [4, 5, 6]], grad);
+  assert.equal(x.get(1, 0), 4);
+  assert.equal(x.get(-1, -2), 5);
+  assert.equal(x.T.get(2, 1), 6);
+  assert.equal(tensor(3).get(), 3);
+  assert.equal(tensor([true]).get(0), 1);
+  for (const indices of [[0], [0, 0, 0], [-3, 0], [2, 0], [0, 0.5], [NaN, 0]])
+    assert.throws(() => x.get(...indices), RangeError);
+  assert.throws(() => zeros([1, 0]).get(0, 0), RangeError);
+  x.sum().backward();
+  close(x.grad, [[1, 1, 1], [1, 1, 1]]);
+});
+
 test("constructors, immutable shapes, typed data and casts", () => {
   const data = new Float64Array([2, 3]);
   const x = tensor(data);

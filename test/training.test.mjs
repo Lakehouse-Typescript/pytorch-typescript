@@ -341,6 +341,20 @@ test("epoch checkpoint replays shuffled batches and dropout", () => {
   assert.throws(() => torch.setRngState(-1));
 });
 
+test("sequential batches copy contiguous rows and scatter gradients into the source", () => {
+  const features = tensor([[1, 2], [3, 4], [5, 6]], { requiresGrad: true });
+  const labels = tensor([1, 2, 3], { dtype: "int32" });
+  const dataset = new data.TensorDataset(features, labels, zeros([3, 0]));
+  const [[x, y, empty], [last, z]] = new data.DataLoader(dataset, { batchSize: 2 });
+  assert.deepEqual(empty.shape, [2, 0]);
+  assert.equal(y.dtype, "int32");
+  y.copy_(tensor([9, 9]));
+  assert.deepEqual(labels.toArray(), [1, 2, 3]);
+  assert.deepEqual(z.toArray(), [3]);
+  x.sum().add(last.sum().mul(2)).backward();
+  assert.deepEqual(features.grad.toArray(), [[1, 1], [1, 1], [2, 2]]);
+});
+
 test("sequential batches stop with the caller's reason", () => {
   const controller = new AbortController();
   const dataset = new data.TensorDataset(torch.arange(5));

@@ -54,9 +54,12 @@ export class DataLoader implements Iterable<Tensor[]> {
       signal?.throwIfAborted();
       const start = i * this.batchSize;
       const end = Math.min(start + this.batchSize, this.dataset.length);
-      const batch = indices ? indices.slice(start, end) : Array.from({ length: end - start }, (_, j) => start + j);
-      const ids = tensor(batch, { dtype: "int32" });
-      yield this.dataset.tensors.map((t) => t.indexSelect(0, ids));
+      if (indices) {
+        const ids = tensor(indices.slice(start, end), { dtype: "int32" });
+        yield this.dataset.tensors.map((t) => t.indexSelect(0, ids));
+      } else {
+        yield this.dataset.tensors.map((t) => t.slice(0, start, end));
+      }
     }
   }
 }

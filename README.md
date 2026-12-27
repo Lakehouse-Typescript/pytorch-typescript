@@ -2,7 +2,7 @@
 
 Train neural networks on the CPU in TypeScript and exchange model weights with Python PyTorch using SafeTensors. Run the tensor engine on Node.js 20+ and modern browsers with JavaScript typed arrays and ES modules.
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Training example](examples/train.mjs) ·
+[Quick start](#quick-start) · [Gradients](#inspect-gradients) · [Resume training](#resume-training) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Training example](examples/train.mjs) ·
 [Sequence training](examples/sequence.mjs) · [Streaming](examples/streaming.ts) ·
 [Custom module](examples/classifier.ts) · [Reference checks](reference/README.md) · [Apache 2.0](LICENSE)
 
@@ -88,6 +88,22 @@ const { values, indices } = scores.topk(2);
 console.log(indices.toArray(), values.toArray());
 ```
 
+## Read a single prediction
+
+Use `get` to read a number directly from a tensor. Give one coordinate per axis.
+An index of `-1` picks the last entry on that axis.
+
+```js
+import { tensor } from "pytorch-typescript";
+
+const scores = tensor([[0.75, 0.25], [0.125, 0.875]]);
+console.log(scores.get(0, 0)); // 0.75
+console.log(scores.get(-1, -1)); // 0.875
+```
+
+Use `select` to keep a tensor in the gradient graph. For numerical work in
+`scipy-typescript`, its `asMatrix(scores)` helper copies the scores into rows.
+
 ## Inspect gradients
 
 ```js
@@ -155,8 +171,8 @@ Pass `{ batchSize: 32, signal }` to `new data.DataLoader(dataset, options)`.
 Use `loader.batches({ signal })` to cancel a single epoch and reuse the same
 loader for the next one. The signal on the loader applies to every epoch.
 The iterator checks the signal before the first batch and between batches,
-then throws the caller's reason on cancellation. Sequential loading allocates
-indices for one batch at a time. Shuffled loading keeps a full permutation.
+then throws the caller's reason on cancellation. Sequential loading copies
+contiguous slices into each batch. Shuffled loading keeps a full permutation.
 
 ## Development
 
