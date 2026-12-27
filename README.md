@@ -168,3 +168,14 @@ node reference/browser.mjs
 The [reference suite](reference/README.md) compares values and gradients
 with Python and trains a classifier on handwritten digits. Python is an
 optional development tool. All runtime operations run locally in JavaScript.
+
+### Check a tensor checkpoint
+
+The SafeTensors fixtures cover scalar and empty tensors, offsets into a
+larger byte array and exact 64-bit conversions. They also check how the
+reader handles overlapping data ranges.
+
+```sh
+npm run build
+node --test test/checkpoint.test.mjs
+```
