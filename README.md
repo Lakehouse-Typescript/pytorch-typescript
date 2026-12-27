@@ -43,9 +43,11 @@ const labels = torch.noGrad(() => model.forward(x).argmax(1));
 console.log(labels.toArray()); // [0, 1, 1, 0]
 ```
 
-Pass raw logits to cross entropy. Use `model.eval()` for prediction so dropout
-and batch normalization switch to evaluation behavior. Use a synchronous
-`torch.noGrad` callback for inference.
+The seed makes the initial weights repeatable. Each step clears the previous
+gradients and passes raw logits to cross entropy. For prediction, `model.eval()`
+switches layers such as dropout and batch normalization to evaluation mode.
+The synchronous `torch.noGrad` callback also skips building a gradient graph
+for the prediction.
 
 ## Train on sequences
 
