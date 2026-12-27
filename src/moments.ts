@@ -18,6 +18,17 @@ function slices(input: Shape, { axes, reduced, count }: ReductionLayout) {
   return { start, stride, runs: count / input[last], span: input[last] * stride };
 }
 
+// Work in units where squaring a double cannot overflow or underflow.
+// Shifting same-sign values first preserves midpoints between adjacent floats.
+export function centeringParameters(min: number, max: number, eps = 0) {
+  const magnitude = Math.max(Math.abs(min), Math.abs(max), Math.sqrt(Math.abs(eps)));
+  let scale = 1;
+  if (min !== max && (magnitude > 2 ** 450 || (magnitude > 0 && magnitude < 2 ** -450)))
+    scale = 2 ** Math.min(1023, Math.floor(Math.log2(magnitude)));
+  const origin = (min > 0 ? min : max < 0 ? max : 0) / scale;
+  return { origin, scale };
+}
+
 export function moments(
   x: Storage,
   input: Shape,
@@ -51,10 +62,7 @@ export function moments(
           max = Math.max(max, x[i]);
         }
       }
-      const magnitude = Math.max(Math.abs(min), Math.abs(max));
-      if (magnitude > 2 ** 450 || (magnitude > 0 && magnitude < 2 ** -450))
-        scale = 2 ** Math.min(1023, Math.floor(Math.log2(magnitude)));
-      origin = (min > 0 ? min : max < 0 ? max : 0) / scale;
+      ({ origin, scale } = centeringParameters(min, max));
       if (origins && scales) {
         origins[row] = origin;
         scales[row] = scale;

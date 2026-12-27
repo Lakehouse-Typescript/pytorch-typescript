@@ -1,7 +1,7 @@
 import { axis, broadcast, inferred, numel, offset, project, reduction, same, strides, type Shape } from "./shape.js";
 import { moments } from "./moments.js";
 import { multiply, multiplyRows } from "./matrix.js";
-import { expTail } from "./normalization.js";
+import { expTail, softmaxBackward } from "./normalization.js";
 import { rankedIndices } from "./ranking.js";
 import { uniform, normal } from "./random.js";
 
@@ -974,28 +974,17 @@ export class Tensor {
     // Keep each normalization in double precision, including the shift for large logits.
     for (let row = 0; row < rows; row++) {
       const start = Math.floor(row / inner) * inner * n + (row % inner);
-      let max = -Infinity,
-        total = 0;
+      let max = -Infinity;
       for (let j = 0; j < n; j++) max = Math.max(max, this.raw[start + j * inner]);
       // A fully blocked attention row has zero probabilities and zero gradient.
       if (zeroMasked && max === -Infinity) {
         if (recording && this.requiresGrad) (blocked ??= new Uint8Array(rows))[row] = 1;
         continue;
       }
-      let log = 0;
-      if (mode === "softmax") {
-        for (let j = 0; j < n; j++) {
-          const i = start + j * inner;
-          const exp = Math.exp(this.raw[i] - max);
-          values[i] = exp;
-          total += exp;
-        }
-      } else {
-        const tail = expTail(this.raw, start, n, inner, max, probs);
-        total = 1 + tail;
-        log = Math.log1p(tail);
-        if (complements) complements[row] = tail / total;
-      }
+      const tail = expTail(this.raw, start, n, inner, max, probs);
+      const total = 1 + tail;
+      const log = mode === "softmax" ? 0 : Math.log1p(tail);
+      if (complements) complements[row] = tail / total;
       if (mode === "logsumexp") values[row] = Number.isFinite(max) ? max + log : max;
       for (let j = 0; j < n; j++) {
         const i = start + j * inner;
@@ -1007,17 +996,21 @@ export class Tensor {
       [
         this,
         (g) => {
-          const grad = new Float64Array(this.numel());
+          const grad = mode === "softmax" ? g : new Float64Array(this.numel());
           for (let row = 0; row < rows; row++) {
             const start = Math.floor(row / inner) * inner * n + (row % inner);
-            if (blocked?.[row]) continue;
+            if (mode === "softmax") {
+              if (blocked?.[row]) {
+                for (let j = 0; j < n; j++) g[start + j * inner] = 0;
+              } else softmaxBackward(probs!, g, start, n, inner);
+              continue;
+            }
             let sum = 0;
             let peak = -1;
-            if (mode !== "logsumexp")
+            if (mode === "logSoftmax")
               for (let j = 0; j < n; j++) {
                 const i = start + j * inner;
-                if (mode === "softmax") sum += probs![i] * g[i];
-                else if (probs![i] > 0.5 && Number.isFinite(g[i])) peak = i;
+                if (probs![i] > 0.5 && Number.isFinite(g[i])) peak = i;
                 else sum += g[i];
               }
             // Separate the dominant class so neither 1 - p nor the sum of
@@ -1029,12 +1022,7 @@ export class Tensor {
             for (let j = 0; j < n; j++) {
               const i = start + j * inner;
               if (i === peak) continue;
-              grad[i] =
-                mode === "logsumexp"
-                  ? probs![i] * g[row]
-                  : mode === "softmax"
-                    ? probs![i] * (g[i] - sum)
-                    : g[i] - probs![i] * sum;
+              grad[i] = mode === "logsumexp" ? probs![i] * g[row] : g[i] - probs![i] * sum;
             }
           }
           return grad;

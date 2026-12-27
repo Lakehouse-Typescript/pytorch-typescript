@@ -1,3 +1,4 @@
+import { centeringParameters } from "./moments.js";
 import { expTail } from "./normalization.js";
 import { blockedAttention } from "./attention.js";
 import { Tensor, isGradEnabled, rand, zerosLike } from "./tensor.js";
@@ -240,8 +241,8 @@ export function layerNorm(input: Tensor, normalizedShape: Shape, weight?: Tensor
   ) {
     throw new RangeError("Invalid normalized shape");
   }
-  // Each normalized suffix is contiguous. Reuse the output for the centered
-  // values, rounding at the same boundaries as the individual tensor ops.
+  // Compute statistics in double precision, rounding only the normalized
+  // output before the affine transform. A float32 mean can lose half a step.
   const width = numel(normalizedShape);
   const dtype = input.dtype === "float64" ? "float64" : "float32";
   const round = dtype === "float32" ? Math.fround : (x: number) => x;
@@ -251,55 +252,76 @@ export function layerNorm(input: Tensor, normalizedShape: Shape, weight?: Tensor
   const rows = width ? x.length / width : 0;
   const means = track ? new Float64Array(rows) : undefined;
   const roots = track ? new Float64Array(rows) : undefined;
-  const epsilon = round(eps);
+  const origins = track && dtype === "float64" ? new Float64Array(rows) : undefined;
+  const scales = track && dtype === "float64" ? new Float64Array(rows) : undefined;
   for (let row = 0; row < rows; row++) {
     const start = row * width,
       end = start + width;
+    let origin = 0, scale = 1;
+    if (dtype === "float64") {
+      let min = Infinity, max = -Infinity;
+      for (let i = start; i < end; i++) {
+        min = Math.min(min, x[i]);
+        max = Math.max(max, x[i]);
+      }
+      ({ origin, scale } = centeringParameters(min, max, eps));
+      if (origins && scales) {
+        origins[row] = origin;
+        scales[row] = scale;
+      }
+    }
     let sum = 0;
-    for (let i = start; i < end; i++) sum += x[i];
-    const mean = round(sum / width);
+    for (let i = start; i < end; i++) sum += x[i] / scale - origin;
+    const mean = sum / width;
     let squares = 0;
     for (let i = start; i < end; i++) {
-      const centered = round(x[i] - mean);
-      values[i] = centered;
-      squares += round(centered * centered);
+      const centered = x[i] / scale - origin - mean;
+      squares += centered * centered;
     }
-    const root = Math.sqrt(round(round(squares / width) + epsilon));
+    const root = Math.sqrt(squares / width + eps / scale / scale);
     if (means && roots) {
       means[row] = mean;
       roots[row] = root;
     }
-    const divisor = round(root);
-    for (let i = start; i < end; i++) values[i] /= divisor;
+    for (let i = start; i < end; i++) values[i] = (x[i] / scale - origin - mean) / root;
   }
 
-  // Save just two numbers per row. As in Tensor.sqrt, the derivative uses
-  // the unrounded root, while division uses its stored (rounded) value.
   function backward(g: Float64Array, pending?: Float64Array) {
     const grad = pending ?? g;
     for (let row = 0; row < rows; row++) {
       const start = row * width,
         end = start + width;
-      const mean = means![row],
-        root = roots![row],
-        divisor = round(root);
+      const origin = origins?.[row] ?? 0,
+        scale = scales?.[row] ?? 1,
+        mean = means![row],
+        root = roots![row];
       let dRoot = 0;
+      let constant = Number.isFinite(g[start]) && Number.isFinite(root) && root > 0;
       for (let i = start; i < end; i++) {
-        const centered = round(x[i] - mean);
-        dRoot += g[i] * (-centered / (divisor * divisor));
+        const centered = x[i] / scale - origin - mean;
+        dRoot += g[i] * (-centered / (root * root));
+        if (g[i] !== g[start]) constant = false;
+      }
+      // The normalized row sums to zero. A constant seed contributes
+      // nothing, even if summing thousands of rounded terms would drift.
+      if (constant) {
+        if (!pending) grad.fill(0, start, end);
+        continue;
       }
       const dSquare = (dRoot * (0.5 / root)) / width;
       let dMean = 0;
       for (let i = start; i < end; i++) {
-        const centered = round(x[i] - mean);
-        g[i] = g[i] * (1 / divisor) + dSquare * (2 * centered);
+        const centered = x[i] / scale - origin - mean;
+        g[i] = g[i] * (1 / root) + dSquare * (2 * centered);
         dMean -= g[i];
       }
-      // A residual connection may already have contributed to the input.
-      // Accumulate the direct path before the mean path, in graph order.
-      if (pending) for (let i = start; i < end; i++) pending[i] += g[i];
+      // Restore input units before accumulating into a residual branch.
       const shift = dMean / width;
-      for (let i = start; i < end; i++) grad[i] += shift;
+      if (pending && scale === 1) {
+        for (let i = start; i < end; i++) pending[i] = pending[i] + g[i] + shift;
+      } else {
+        for (let i = start; i < end; i++) grad[i] = (pending?.[i] ?? 0) + (g[i] + shift) / scale;
+      }
     }
     return grad;
   }

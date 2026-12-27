@@ -242,8 +242,10 @@ test("LayerNorm matches composed operations for inference and all three gradient
       const seed = torch.randn(shape, { dtype });
       const dims = suffix.map((_, i) => i - suffix.length);
       const eps = 0.00037;
-      const centered = x.sub(x.mean(dims, true));
-      const expected = centered.div(centered.square().mean(dims, true).add(eps).sqrt()).mul(w).add(b);
+      const input = x.to("float64");
+      const centered = input.sub(input.mean(dims, true));
+      const normalized = centered.div(centered.square().mean(dims, true).add(eps).sqrt());
+      const expected = normalized.to(dtype).mul(w).add(b);
       expected.backward(seed);
       const gradients = [x, w, b].map((p) => p.grad.data);
       for (const p of [x, w, b]) p.zeroGrad();
