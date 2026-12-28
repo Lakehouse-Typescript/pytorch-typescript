@@ -2,7 +2,7 @@
 
 Build tensors, compute gradients and train neural networks on the CPU with JavaScript typed arrays. Exchange model weights with Python PyTorch through SafeTensors.
 
-Node.js 20+ · [`pytorch-typescript` on npm](https://www.npmjs.com/package/pytorch-typescript) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Apache 2.0](LICENSE)
+Node.js 20+ · [`pytorch-typescript` on npm](https://www.npmjs.com/package/pytorch-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 

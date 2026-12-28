@@ -39,6 +39,7 @@
     "examples",
     "README.md",
     "FEATURES.md",
+    "GUIDE.md",
     "reference/README.md"
   ],
   "scripts": {
