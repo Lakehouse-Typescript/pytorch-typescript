@@ -96,6 +96,39 @@ function swapAxes(src: Storage, dst: Storage, rows: number, cols: number, inner:
   }
 }
 
+// Reducing trailing dimensions gives one contiguous row per output value.
+function rowExtrema(x: Tensor, shape: Shape, count: number, maximum: boolean) {
+  const input = x.raw;
+  const out = storage(x.dtype, numel(shape));
+  for (let row = 0; row < out.length; row++) {
+    const start = row * count, end = start + count;
+    let value = input[start];
+    if (maximum) {
+      for (let i = start + 1; i < end; i++) value = Math.max(value, input[i]);
+    } else {
+      for (let i = start + 1; i < end; i++) value = Math.min(value, input[i]);
+    }
+    out[row] = value;
+  }
+  return Tensor.fromBuffer(shape, x.dtype, out, [
+    [
+      x,
+      (g) => {
+        const grad = new Float64Array(input.length);
+        for (let row = 0; row < out.length; row++) {
+          const start = row * count, end = start + count, value = out[row];
+          let ties = 0;
+          for (let i = start; i < end; i++) if (input[i] === value) ties++;
+          if (!ties) continue;
+          const share = g[row] / ties;
+          for (let i = start; i < end; i++) if (input[i] === value) grad[i] = share;
+        }
+        return grad;
+      },
+    ],
+  ]);
+}
+
 export class Tensor {
   readonly shape: Shape;
   readonly dtype: DType;
@@ -811,14 +844,15 @@ export class Tensor {
 
   private reduce(kind: "sum" | "mean" | "max" | "min", dim?: number | Shape, keepdim = false): Tensor {
     const { axes, reduced, shape, count } = reduction(this.shape, dim, keepdim);
-    const index = project(this.shape, reduced);
     const extreme = kind === "max" || kind === "min";
     if (extreme && !count) throw new RangeError("Empty reduction dimension");
+    const contiguous = axes.length > 0 && axes.every((d) => d >= this.ndim - axes.length);
+    if (contiguous && extreme) return rowExtrema(this, shape, count, kind === "max");
+    const index = project(this.shape, reduced);
     const out = new Float64Array(numel(shape));
     if (extreme) out.fill(kind === "max" ? -Infinity : Infinity);
     const input = this.raw;
-    const contiguous = axes.length > 0 && axes.every((d) => d >= this.ndim - axes.length);
-    if (contiguous && !extreme) {
+    if (contiguous) {
       for (let row = 0; row < out.length; row++) {
         let sum = 0;
         for (let i = row * count, end = i + count; i < end; i++) sum += input[i];
@@ -842,7 +876,7 @@ export class Tensor {
         this,
         (g) => {
           const grad = new Float64Array(this.numel());
-          if (contiguous && !extreme) {
+          if (contiguous) {
             for (let row = 0; row < g.length; row++)
               grad.fill(kind === "mean" ? g[row] / count : g[row], row * count, (row + 1) * count);
             return grad;

@@ -124,6 +124,49 @@ test("broadcasting, reduction axes, tied extrema and zero sizes", () => {
   close(b.grad, [[0, 0]]);
 });
 
+test("trailing extrema preserve signed zeros, NaNs and tied gradients", () => {
+  for (const dtype of ["float32", "float64"]) {
+    for (const op of ["amax", "amin"]) {
+      const x = tensor(
+        [
+          [[-0, 0], [0, -0]],
+          [[-Infinity, 1], [Infinity, NaN]],
+          [[-5, 8], [-5, 8]],
+        ],
+        { dtype, requiresGrad: true },
+      );
+      const y = x[op]([-1, 1], true);
+      assert.equal(y.dtype, dtype);
+      assert.deepEqual(y.shape, [3, 1, 1]);
+      assert.equal(y.get(0, 0, 0), op === "amax" ? 0 : -0);
+      assert.ok(Number.isNaN(y.get(1, 0, 0)));
+      assert.equal(y.get(2, 0, 0), op === "amax" ? 8 : -5);
+      y.backward(tensor([[[8]], [[7]], [[-6]]], { dtype }));
+      const last = op === "amax" ? [0, -3] : [-3, 0];
+      assert.deepEqual(x.grad.toArray(), [
+        [[2, 2], [2, 2]],
+        [[0, 0], [0, 0]],
+        [last, last],
+      ]);
+    }
+  }
+});
+
+test("extrema handle full, strided, empty and integral reductions", () => {
+  const x = tensor([[3, 4], [3, 1]], grad);
+  x.amax(0).sum().add(x.amin()).backward();
+  close(x.grad, [[0.5, 1], [0.5, 1]]);
+  assert.deepEqual(zeros([0, 2]).amax(1).shape, [0]);
+  assert.throws(() => zeros([2, 0]).amin(-1), /Empty reduction/);
+  const ints = tensor([[-9, -3], [4, 7]], { dtype: "int32" });
+  assert.equal(ints.amax(-1).dtype, "int32");
+  assert.deepEqual(ints.amax(-1).toArray(), [-3, 7]);
+  assert.deepEqual(ints.amin(-1).toArray(), [-9, 4]);
+  const flags = tensor([[true, true], [false, true]]);
+  assert.equal(flags.amin(1).dtype, "bool");
+  assert.deepEqual(flags.amin(1).toArray(), [1, 0]);
+});
+
 test("permutation, stepped slices, repeated gather, stack and cat scatter gradients", () => {
   const a = arange(12).reshape(3, 4).detach().requiresGrad_();
   const z = a.T.slice(0, -4, -1, 2).indexSelect(1, tensor([1, 1, 2]));

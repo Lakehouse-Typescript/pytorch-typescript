@@ -35,6 +35,16 @@ const workloads = [
     },
   ],
   [
+    "amax",
+    [256, 512],
+    () => ({ forward: (x) => x.amax(-1), parameters: () => [] }),
+  ],
+  [
+    "amin",
+    [32, 64, 64],
+    () => ({ forward: (x) => x.amin([1, 2]), parameters: () => [] }),
+  ],
+  [
     "dense",
     [64, 64],
     ({ nn }) => new nn.Sequential(new nn.Linear(64, 128), new nn.ReLU(), new nn.Linear(128, 10)),
