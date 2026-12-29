@@ -1,6 +1,6 @@
-# PyTorch TypeScript — Train neural networks in Node.js and browsers
+# PyTorch TypeScript
 
-Build tensors, compute gradients and train neural networks on the CPU with JavaScript typed arrays. Exchange model weights with Python PyTorch through SafeTensors.
+Train a neural network in Node.js or a browser using JavaScript typed arrays. Tensor operations and gradient calculations run on the CPU. Use SafeTensors to share model weights with PyTorch in Python.
 
 Node.js 20+ · [`pytorch-typescript` on npm](https://www.npmjs.com/package/pytorch-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -12,9 +12,7 @@ Install the library in a Node.js project.
 npm install pytorch-typescript
 ```
 
-Save the classifier below as `train.mjs` and run `node train.mjs`. It learns
-XOR and prints `[0, 1, 1, 0]`. To try the weight save and reload example,
-run `node node_modules/pytorch-typescript/examples/train.mjs`.
+Save the classifier below as `train.mjs` and run `node train.mjs`. It learns XOR, which gives `1` when the two inputs differ. After 150 training steps, the four predictions are `[0, 1, 1, 0]`.
 
 ## Train a classifier
 
@@ -41,10 +39,10 @@ const labels = torch.noGrad(() => model.forward(x).argmax(1));
 console.log(labels.toArray()); // [0, 1, 1, 0]
 ```
 
-The seed makes the initial weights repeatable. Each step clears the previous
-gradients and passes raw logits to cross entropy. For prediction, `model.eval()`
-switches layers such as dropout and batch normalization to evaluation mode.
-The synchronous `torch.noGrad` callback also skips building a gradient graph
-for the prediction.
+`torch.manualSeed(42)` gives each run the same starting weights. Every step clears the old gradients, computes cross-entropy loss from the raw logits and updates the weights.
+
+For prediction, `model.eval()` puts layers like dropout and batch normalization in evaluation mode. `torch.noGrad` pauses gradient tracking for the synchronous callback.
+
+Run `node node_modules/pytorch-typescript/examples/train.mjs` to try saving and reloading weights.
 
 [Sequence models](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md#train-on-sequences) · [Inspect gradients](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md#inspect-gradients) · [Python interoperability](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md#exchange-weights-with-python) · [Resume training](https://github.com/Lakehouse-Typescript/pytorch-typescript/blob/main/GUIDE.md#resume-training) · [Reference checks](reference/README.md)

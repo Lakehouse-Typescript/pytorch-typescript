@@ -25,6 +25,18 @@ const multiplyValues = (x: number, y: number) => x * y;
 const unitDerivative = () => 1;
 const passThrough: Pullback = (g) => g;
 
+// Rounding a large floating-point power can discard even its lowest 32 bits.
+function intPower(base: number, exponent: number) {
+  if (exponent < 0) return base === 1 ? 1 : base === -1 ? (exponent & 1 ? -1 : 1) : 0;
+  let result = 1;
+  while (exponent > 0) {
+    if (exponent & 1) result = Math.imul(result, base);
+    exponent >>>= 1;
+    base = Math.imul(base, base);
+  }
+  return result;
+}
+
 let recording = true;
 export function isGradEnabled() {
   return recording;
@@ -119,9 +131,9 @@ function rowExtrema(x: Tensor, shape: Shape, count: number, maximum: boolean) {
           const start = row * count, end = start + count, value = out[row];
           let ties = 0;
           for (let i = start; i < end; i++) if (input[i] === value) ties++;
-          if (!ties) continue;
+          // A NaN extremum has no ties. Its entire reduction slice has undefined gradients.
           const share = g[row] / ties;
-          for (let i = start; i < end; i++) if (input[i] === value) grad[i] = share;
+          for (let i = start; i < end; i++) grad[i] = share * Number(input[i] === value);
         }
         return grad;
       },
@@ -491,6 +503,13 @@ export class Tensor {
     );
   }
   pow(b: Operand) {
+    if (!this.isFloatingPoint() && (typeof b === "number" ? Number.isInteger(b) : !b.isFloatingPoint())) {
+      if (typeof b === "number") {
+        if (b < 0) throw new RangeError("Integer tensors require a non-negative scalar integer exponent");
+        if (b > 2147483647) throw new RangeError("Exponent exceeds int32 range");
+      }
+      return this.binary(b, intPower, unitDerivative, unitDerivative);
+    }
     return this.binary(
       b,
       Math.pow,
@@ -553,7 +572,7 @@ export class Tensor {
     );
   }
   maskedFill(mask: Tensor, value: number) {
-    return where(mask, value, this);
+    return where(mask, selectionScalar(value, this.dtype), this);
   }
   neg() {
     return this.unary(
@@ -563,7 +582,7 @@ export class Tensor {
     );
   }
   abs() {
-    return this.unary(Math.abs, Math.sign, this.dtype);
+    return this.unary(Math.abs, (x) => (x > 0 ? 1 : x < 0 ? -1 : 0), this.dtype);
   }
   square() {
     const dtype = this.dtype === "bool" ? "int32" : this.dtype;
@@ -609,19 +628,23 @@ export class Tensor {
       (_, y) => y * (1 - y),
     );
   }
-  relu() {
+  private maskedUnary(value: (x: number) => number, passes: (x: number) => boolean) {
     const input = this.raw;
     const out = storage(this.dtype, input.length);
-    for (let i = 0; i < input.length; i++) out[i] = Math.max(0, input[i]);
+    for (let i = 0; i < input.length; i++) out[i] = value(input[i]);
     return Tensor.fromBuffer(this.shape, this.dtype, out, [
       [
         this,
         (g) => {
-          for (let i = 0; i < g.length; i++) g[i] *= +(input[i] > 0);
+          // A masked gradient is zero even if the upstream value is infinite or NaN.
+          for (let i = 0; i < g.length; i++) if (!passes(input[i])) g[i] = 0;
           return g;
         },
       ],
     ]);
+  }
+  relu() {
+    return this.maskedUnary((x) => (x < 0 ? 0 : x), (x) => !(x <= 0));
   }
   silu() {
     return this.mul(this.sigmoid());
@@ -637,10 +660,13 @@ export class Tensor {
     );
   }
   clamp(min: number, max: number) {
-    return this.unary(
+    if (this.dtype === "float32") {
+      min = Math.fround(min);
+      max = Math.fround(max);
+    }
+    return this.maskedUnary(
       (x) => Math.min(max, Math.max(min, x)),
-      (x) => +(x >= min && x <= max),
-      this.dtype,
+      (x) => x > min && x < max,
     );
   }
 
@@ -890,9 +916,7 @@ export class Tensor {
           for (let i = 0; i < grad.length; i++) {
             const j = index(i);
             grad[i] = extreme
-              ? this.raw[i] === out[j]
-                ? g[j] / ties[j]
-                : 0
+              ? (g[j] / ties[j]) * Number(this.raw[i] === out[j])
               : kind === "mean"
                 ? g[j] / count
                 : g[j];
@@ -1049,7 +1073,11 @@ export class Tensor {
         log = Math.log1p(tail);
         if (complements) complements[row] = tail / total;
       }
-      if (mode === "logsumexp") values[row] = Number.isFinite(max) ? max + log : max;
+      if (mode === "logsumexp") {
+        values[row] = Number.isFinite(max) ? max + log : max;
+        // exp(x - max) already has the right derivative for infinite reductions.
+        if (!Number.isFinite(max)) continue;
+      }
       for (let j = 0; j < n; j++) {
         const i = start + j * inner;
         if (probs) probs[i] /= total;
@@ -1276,14 +1304,21 @@ export function allclose(a: Tensor, b: Tensor, rtol = 1e-5, atol = 1e-8, equalNa
   );
 }
 
+function selectionScalar(value: number, dtype: DType) {
+  if (dtype === "int32" && !(value >= -2147483648 && value < 2147483648))
+    throw new RangeError("Selection value exceeds int32 range");
+  if (dtype === "float32" && Number.isFinite(value) && !Number.isFinite(Math.fround(value)))
+    throw new RangeError("Selection value exceeds float32 range");
+  return tensor(value, { dtype });
+}
+
 export function where(condition: Tensor, input: Operand, other: Operand): Tensor {
   if (condition.dtype !== "bool") throw new TypeError("Expected a boolean condition");
-  const asTensor = (a: Operand, b: Operand) =>
-    a instanceof Tensor
-      ? a
-      : tensor(a, {
-          dtype: b instanceof Tensor && (b.isFloatingPoint() || Number.isInteger(a)) ? b.dtype : "float32",
-        });
+  const asTensor = (a: Operand, b: Operand) => {
+    if (a instanceof Tensor) return a;
+    if (b instanceof Tensor && b.isFloatingPoint()) return selectionScalar(a, b.dtype);
+    return selectionScalar(a, b instanceof Tensor && Number.isInteger(a) ? "int32" : "float32");
+  };
   const a = asTensor(input, other),
     b = asTensor(other, input);
   const shape = broadcast(broadcast(a.shape, b.shape), condition.shape);

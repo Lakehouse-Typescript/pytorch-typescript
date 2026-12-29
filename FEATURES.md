@@ -10,7 +10,7 @@ and options, arrays for shapes, and `forward` for module calls.
 
 | Task | API |
 | --- | --- |
-| Create | `tensor`, `zeros`, `ones`, `zerosLike`, `onesLike`, `full`, `eye`, `arange`, `linspace`, `rand`, `randn` |
+| Create | `tensor`, [`fromView`](GUIDE.md#import-a-typed-view), `zeros`, `ones`, `zerosLike`, `onesLike`, `full`, `eye`, `arange`, `linspace`, `rand`, `randn` |
 | Inspect | `shape`, `dtype`, `device`, `ndim`, `size`, `numel`, `item`, `get`, `data`, `toArray`, `allclose` |
 | Change shape | `reshape`, `flatten`, `squeeze`, `unsqueeze`, `expand`, `permute`, `transpose`, `T` |
 | Select and combine | `slice`, `select`, `gather`, `indexSelect`, `where`, `maskedFill`, `cat`, `stack`, `chunk` |

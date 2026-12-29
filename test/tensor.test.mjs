@@ -145,7 +145,7 @@ test("trailing extrema preserve signed zeros, NaNs and tied gradients", () => {
       const last = op === "amax" ? [0, -3] : [-3, 0];
       assert.deepEqual(x.grad.toArray(), [
         [[2, 2], [2, 2]],
-        [[0, 0], [0, 0]],
+        [[NaN, NaN], [NaN, NaN]],
         [last, last],
       ]);
     }
@@ -342,4 +342,94 @@ test("division preserves finite denominator gradients at extreme scales", () => 
     x.div(y).backward();
     assert.equal(y.grad.item(), -1 / value);
   }
+});
+
+test("int32 powers preserve low bits for scalar, paired and broadcast exponents", () => {
+  const ints = (values) => tensor(values, { dtype: "int32" });
+  const base = ints([2147483647, 46341, 13, -31]);
+  assert.deepEqual(base.pow(2).data, base.square().data);
+  assert.deepEqual(base.pow(15).toArray(), [2147483647, -1942725491, 1788720133, 510534177]);
+  assert.deepEqual(base.pow(ints([2, 3, 15, 20])).toArray(), [1, -1932785795, 1788720133, 211350913]);
+  assert.deepEqual(base.pow(ints([[0], [100]])).toArray(), [
+    [1, 1, 1, 1],
+    [1, 732482801, 1851527441, 1493912449],
+  ]);
+  assert.deepEqual(ints([-1, -1, -2, 0, 1, 2]).pow(ints([-3, -4, -1, -1, -1, -2])).toArray(), [-1, 1, 0, 0, 1, 0]);
+  assert.throws(() => base.pow(-1), /negative/i);
+  assert.throws(() => base.pow(2 ** 31), /int32/i);
+  assert.equal(ints([4]).pow(0.5).item(), 2);
+  assert.equal(tensor(2, grad).pow(-1).item(), 0.5);
+});
+
+test("where selects integer values alongside boolean tensors", () => {
+  const mask = tensor([true, false]);
+  const flag = tensor([false, true]);
+  const result = torch.where(mask, flag, 5);
+  assert.equal(result.dtype, "int32");
+  assert.deepEqual(result.toArray(), [0, 5]);
+  assert.deepEqual(torch.where(mask, -3, flag).toArray(), [-3, 1]);
+  assert.deepEqual(torch.where(mask, 0.5, flag).toArray(), [0.5, 1]);
+  assert.equal(torch.where(mask, flag, flag).dtype, "bool");
+  assert.equal(flag.maskedFill(mask, 5).dtype, "bool");
+  assert.deepEqual(flag.maskedFill(mask, 5).toArray(), [1, 1]);
+});
+
+test("masked branches of relu and clamp remain zero with nonfinite upstream gradients", () => {
+  for (const dtype of ["float32", "float64"]) {
+    const x = tensor([-3, -0, 0, 4, NaN], { dtype, requiresGrad: true });
+    const y = x.relu();
+    assert.ok(Object.is(y.get(1), -0));
+    y.backward(ones([5]));
+    assert.deepEqual(x.grad.toArray(), [0, 0, 0, 1, 1]);
+    x.zeroGrad();
+    y.backward(tensor([Infinity, -Infinity, NaN, 3, 5]));
+    assert.deepEqual(x.grad.toArray(), [0, 0, 0, 3, 5]);
+    x.zeroGrad();
+    x.clamp(-1, 1).backward(tensor([Infinity, 2, 3, NaN, 5]));
+    assert.deepEqual(x.grad.toArray(), [0, 2, 3, 0, 0]);
+    const bounds = tensor([0.1, 0.2, 0.3], { dtype, requiresGrad: true });
+    bounds.clamp(0.1, 0.3).backward(tensor([Infinity, 3, 5]));
+    assert.deepEqual(bounds.grad.toArray(), [0, 3, 0]);
+    x.zeroGrad();
+    x.abs().sum().backward();
+    assert.deepEqual(x.grad.toArray(), [-1, 0, 0, 1, 0]);
+  }
+});
+
+test("extrema propagate undefined gradients only in affected reduction slices", () => {
+  for (const method of ["amin", "amax"]) {
+    for (const dim of [0, 1]) {
+      const rows = tensor([[1, NaN, 3], [4, 4, 4]], grad);
+      const x = dim === 0 ? rows.T : rows;
+      x[method](dim).backward(tensor([1, 6]));
+      assert.deepEqual(rows.grad.toArray(), [[NaN, NaN, NaN], [2, 2, 2]]);
+    }
+  }
+});
+
+test("logsumexp keeps finite terms at zero gradient next to positive infinity", () => {
+  const x = tensor([[Infinity, 2, 1], [-Infinity, -Infinity, -Infinity], [NaN, 1, 2]], grad);
+  const y = x.logsumexp(1);
+  assert.deepEqual(y.toArray(), [Infinity, -Infinity, NaN]);
+  y.sum().backward();
+  assert.deepEqual(x.grad.toArray(), [[NaN, 0, 0], [NaN, NaN, NaN], [NaN, NaN, NaN]]);
+});
+
+test("where and maskedFill validate scalar conversion before narrowing", () => {
+  const input = tensor([1, 2], { dtype: "int32" });
+  const mask = tensor([true, false]);
+  for (const value of [2147483648, -2147483649]) {
+    assert.throws(() => torch.where(mask, input, value), /int32/);
+    assert.throws(() => torch.where(mask, value, input), /int32/);
+    assert.throws(() => input.maskedFill(mask, value), /int32/);
+  }
+  for (const value of [Infinity, -Infinity, NaN]) {
+    assert.throws(() => input.maskedFill(mask, value), /int32/);
+    assert.equal(torch.where(mask, input, value).get(1), value);
+  }
+  assert.deepEqual(input.maskedFill(mask, -1.9).toArray(), [-1, 2]);
+  assert.deepEqual(input.maskedFill(mask, -2147483648).toArray(), [-2147483648, 2]);
+  assert.deepEqual(torch.where(mask, input, 2147483647).toArray(), [1, 2147483647]);
+  assert.throws(() => input.to("float32").maskedFill(mask, 1e100), /float32/);
+  assert.equal(input.to("float32").maskedFill(mask, Infinity).get(0), Infinity);
 });

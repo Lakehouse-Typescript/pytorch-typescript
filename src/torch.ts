@@ -1,4 +1,5 @@
 export * from "./tensor.js";
+export { fromView, type TensorView } from "./views.js";
 export type { Shape } from "./shape.js";
 export { manualSeed, getRngState, setRngState } from "./random.js";
 export { loadSafeTensors, saveSafeTensors } from "./safetensors.js";

@@ -1,6 +1,42 @@
 # PyTorch training and model exchange
 
-[Quick start](README.md) · [Train on sequences](#train-on-sequences) · [Read a single prediction](#read-a-single-prediction) · [Inspect gradients](#inspect-gradients) · [Exchange weights with Python](#exchange-weights-with-python) · [Resume training](#resume-training) · [Stop between training batches](#stop-between-training-batches)
+[Quick start](README.md) · [Import a typed view](#import-a-typed-view) · [Train on sequences](#train-on-sequences) · [Read a single prediction](#read-a-single-prediction) · [Inspect gradients](#inspect-gradients) · [Exchange weights with Python](#exchange-weights-with-python) · [Resume training](#resume-training) · [Stop between training batches](#stop-between-training-batches)
+
+## Import a typed view
+
+Use `torch.fromView` with a NumPy array, a Ray matrix batch, or a typed
+array and shape. It copies the logical elements in row-major order into
+an independent leaf tensor. The producer can reuse its buffer as soon as
+the call returns, including while training.
+
+```ts
+import { torch } from "pytorch-typescript";
+
+const batch = { data: Float32Array.of(1, 2, 3, 4, 5, 6), shape: [2, 3] };
+const x = torch.fromView(batch, { requiresGrad: true });
+x.square().sum().backward();
+console.log(x.grad?.toArray()); // [[2, 4, 6], [8, 10, 12]]
+```
+
+Optional `offset` and `strides` count elements relative to the supplied
+typed array. Transposed, reversed, and broadcast views retain their
+logical order. With `numpy-typescript`, pass an array directly in either
+direction. A tensor's `data` getter provides NumPy with an independent copy.
+
+```ts
+import np from "numpy-typescript";
+import { torch } from "pytorch-typescript";
+
+const matrix = np.asarray([[1, 2], [3, 4]], "float32");
+const x = torch.fromView(matrix.T);
+console.log(np.fromView(x).tolist()); // [[1, 3], [2, 4]]
+```
+
+Float32 and float64 inputs retain their precision. Integer views use
+int32, with uint32 promoted to float64 to preserve its full range. A
+uint8 view tagged `dtype: "bool"` gives a boolean tensor. Pass a target
+dtype in the options to convert during import, for example
+`torch.fromView(batch, { dtype: "float64" })`.
 
 ## Train on sequences
 
