@@ -83,6 +83,15 @@ covers the current thread when available and the process on older Node releases.
 Use `FILTER='gru|lstm' SAMPLES=15 WARMUP=12` before the command to focus on
 recurrent workloads. Set `VERIFY_ONLY=1` with a baseline for a quick parity check.
 
+### Reductions and padding
+
+Use `FILTER='mean-time|amax-spatial|sum-channel|mask-rows|masked-mean'` to time
+reductions and row masks. The sequence workloads use 16 sequences of 64 steps
+with 128 features. They measure the mean over time, filling padded rows with
+zero, and averaging only valid steps using each sequence's length. The image
+workloads take spatial maxima on [4, 16, 16, 128] in NHWC order and per-channel
+sums on [8, 16, 32, 32] in NCHW order.
+
 ### Batch normalization
 
 Use `FILTER=batchnorm` to measure BatchNorm1d on [256, 512] and [16, 64, 128]

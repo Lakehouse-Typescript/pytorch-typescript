@@ -45,6 +45,32 @@ const workloads = [
     () => ({ forward: (x) => x.amin([1, 2]), parameters: () => [] }),
   ],
   [
+    "mean-time",
+    [16, 64, 128],
+    () => ({ forward: (x) => x.mean(1), parameters: () => [] }),
+  ],
+  [
+    "amax-spatial",
+    [4, 16, 16, 128],
+    () => ({ forward: (x) => x.amax([1, 2]), parameters: () => [] }),
+  ],
+  [
+    "sum-channel",
+    [8, 16, 32, 32],
+    () => ({ forward: (x) => x.sum([0, 2, 3]), parameters: () => [] }),
+  ],
+  ...["mask-rows", "masked-mean"].map((name) => [
+    name,
+    [16, 64, 128],
+    ({ torch }) => {
+      const lengths = torch.arange(16, 64, 3).reshape(16, 1);
+      const padding = torch.arange(64).ge(lengths).unsqueeze(-1);
+      const mask = (x) => x.maskedFill(padding, 0);
+      const forward = name === "mask-rows" ? mask : (x) => mask(x).sum(1).div(lengths);
+      return { forward, parameters: () => [] };
+    },
+  ]),
+  [
     "dense",
     [64, 64],
     ({ nn }) => new nn.Sequential(new nn.Linear(64, 128), new nn.ReLU(), new nn.Linear(128, 10)),

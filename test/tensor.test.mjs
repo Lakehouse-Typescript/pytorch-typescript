@@ -167,6 +167,49 @@ test("extrema handle full, strided, empty and integral reductions", () => {
   assert.deepEqual(flags.amin(1).toArray(), [1, 0]);
 });
 
+test("middle and separated reductions match the same slices in contiguous order", () => {
+  const shape = [2, 3, 2, 4];
+  const values = Float64Array.from({ length: 48 }, (_, i) => (i * 7) % 5 - 2);
+  values.set([2 ** 55, -0, 0, NaN, 1, 0, -0, 2, -(2 ** 55)]);
+  for (const dtype of ["float32", "float64"]) {
+    for (const dims of [[1], [1, 2], [0, 2], [0, 2, 3]]) {
+      const kept = [0, 1, 2, 3].filter((d) => !dims.includes(d));
+      const expectedShape = shape.map((size, d) => dims.includes(d) ? 1 : size);
+      const axes = dims.map((d) => d - shape.length).reverse();
+      for (const op of ["sum", "mean", "amin", "amax"]) {
+        const x = tensor(values, { dtype }).reshape(shape).requiresGrad_();
+        const ref = x.detach().requiresGrad_();
+        const rows = ref.permute([...kept, ...dims]).flatten(kept.length);
+        const expected = rows[op](-1).reshape(expectedShape);
+        const actual = x[op](axes, true).retainGrad();
+        assert.deepEqual(actual.shape, expectedShape);
+        assert.deepEqual(actual.toArray(), expected.toArray());
+        const seed = arange(actual.numel()).add(1).reshape(expectedShape);
+        expected.backward(seed);
+        actual.backward(seed);
+        assert.deepEqual(actual.grad.toArray(), seed.toArray());
+        assert.deepEqual(x.grad.toArray(), ref.grad.toArray());
+      }
+    }
+  }
+});
+
+test("middle reductions preserve empty slices and integer promotion", () => {
+  const empty = zeros([2, 0, 3], grad);
+  const mean = empty.mean(1);
+  assert.ok(mean.data.every(Number.isNaN));
+  mean.sum().backward();
+  assert.deepEqual(empty.grad.shape, [2, 0, 3]);
+  assert.deepEqual(empty.sum(1).toArray(), [[0, 0, 0], [0, 0, 0]]);
+  assert.throws(() => empty.amin(1), /Empty reduction/);
+  assert.deepEqual(zeros([2, 3, 0]).amax(1).shape, [2, 0]);
+  const flags = tensor([[[false, true], [true, true]]]);
+  assert.equal(flags.sum(1).dtype, "int32");
+  assert.deepEqual(flags.sum(1).toArray(), [[1, 2]]);
+  assert.equal(flags.mean(1).dtype, "float32");
+  assert.deepEqual(flags.mean(1).toArray(), [[0.5, 1]]);
+});
+
 test("permutation, stepped slices, repeated gather, stack and cat scatter gradients", () => {
   const a = arange(12).reshape(3, 4).detach().requiresGrad_();
   const z = a.T.slice(0, -4, -1, 2).indexSelect(1, tensor([1, 1, 2]));
@@ -372,6 +415,32 @@ test("where selects integer values alongside boolean tensors", () => {
   assert.equal(torch.where(mask, flag, flag).dtype, "bool");
   assert.equal(flag.maskedFill(mask, 5).dtype, "bool");
   assert.deepEqual(flag.maskedFill(mask, 5).toArray(), [1, 1]);
+});
+
+test("where snapshots row masks and accumulates gradients across repeated rows", () => {
+  const mask = tensor([[[true], [true]], [[false], [true]]]);
+  const x = tensor([[[1, 2, 3]], [[4, 5, 6]]], grad);
+  const other = tensor([7, 8, 9], { requiresGrad: true });
+  const y = torch.where(mask, x, other);
+  assert.equal(y.dtype, "float64");
+  assert.deepEqual(y.toArray(), [[[1, 2, 3], [1, 2, 3]], [[7, 8, 9], [4, 5, 6]]]);
+  assert.deepEqual(torch.noGrad(() => torch.where(mask, x, other)).data, y.data);
+  mask.copy_(mask.eq(0));
+  y.backward(arange(1, 13).reshape(2, 2, 3));
+  assert.deepEqual(x.grad.toArray(), [[[5, 7, 9]], [[10, 11, 12]]]);
+  assert.deepEqual(other.grad.toArray(), [7, 8, 9]);
+});
+
+test("row masks reduce scalar gradients and skip nonfinite values on the inactive branch", () => {
+  const mask = tensor([[true], [false]]);
+  const x = tensor([[1, 2], [NaN, Infinity]], grad);
+  const fill = tensor(-1, grad);
+  const y = torch.where(mask, x, fill);
+  assert.deepEqual(y.toArray(), [[1, 2], [-1, -1]]);
+  y.backward(tensor([[Infinity, NaN], [3, 4]]));
+  assert.deepEqual(x.grad.toArray(), [[Infinity, NaN], [0, 0]]);
+  assert.equal(fill.grad.item(), 7);
+  assert.deepEqual(zeros([2, 0]).maskedFill(mask, 7).shape, [2, 0]);
 });
 
 test("masked branches of relu and clamp remain zero with nonfinite upstream gradients", () => {

@@ -1,4 +1,5 @@
 import { axis, broadcast, inferred, numel, offset, project, reduction, same, strides, type Shape } from "./shape.js";
+import { reduceBlocks } from "./reductions.js";
 import { moments } from "./moments.js";
 import { multiply, multiplyRows } from "./matrix.js";
 import { expTail } from "./normalization.js";
@@ -869,57 +870,42 @@ export class Tensor {
   }
 
   private reduce(kind: "sum" | "mean" | "max" | "min", dim?: number | Shape, keepdim = false): Tensor {
-    const { axes, reduced, shape, count } = reduction(this.shape, dim, keepdim);
+    const layout = reduction(this.shape, dim, keepdim);
+    const { axes, shape, count } = layout;
     const extreme = kind === "max" || kind === "min";
-    if (extreme && !count) throw new RangeError("Empty reduction dimension");
-    const contiguous = axes.length > 0 && axes.every((d) => d >= this.ndim - axes.length);
-    if (contiguous && extreme) return rowExtrema(this, shape, count, kind === "max");
-    const index = project(this.shape, reduced);
-    const out = new Float64Array(numel(shape));
-    if (extreme) out.fill(kind === "max" ? -Infinity : Infinity);
+    if (extreme && !count) {
+      throw new RangeError("Empty reduction dimension");
+    }
+    let dtype = this.dtype;
+    if (kind === "mean" && !this.isFloatingPoint()) {
+      dtype = "float32";
+    } else if (kind === "sum" && dtype === "bool") {
+      dtype = "int32";
+    }
+    const contiguous = axes.every((d) => d >= this.ndim - axes.length);
+    if (!contiguous) {
+      const { out, backward } = reduceBlocks(this.raw, this.shape, layout, kind);
+      return Tensor.op(shape, dtype, out, [[this, backward]]);
+    }
+    if (extreme) {
+      return rowExtrema(this, shape, count, kind === "max");
+    }
     const input = this.raw;
-    if (contiguous) {
-      for (let row = 0; row < out.length; row++) {
-        let sum = 0;
-        for (let i = row * count, end = i + count; i < end; i++) sum += input[i];
-        out[row] = sum;
+    const out = storage(dtype, numel(shape));
+    for (let row = 0; row < out.length; row++) {
+      let sum = 0;
+      for (let i = row * count, end = i + count; i < end; i++) {
+        sum += input[i];
       }
-    } else
-      for (let i = 0; i < input.length; i++) {
-        const j = index(i),
-          x = input[i];
-        out[j] = kind === "max" ? Math.max(out[j], x) : kind === "min" ? Math.min(out[j], x) : out[j] + x;
-      }
-    if (kind === "mean") for (let i = 0; i < out.length; i++) out[i] /= count;
-    const dtype =
-      kind === "mean" && !this.isFloatingPoint()
-        ? "float32"
-        : kind === "sum" && this.dtype === "bool"
-          ? "int32"
-          : this.dtype;
-    return Tensor.op(shape, dtype, out, [
+      out[row] = kind === "mean" ? sum / count : sum;
+    }
+    return Tensor.fromBuffer(shape, dtype, out, [
       [
         this,
         (g) => {
-          const grad = new Float64Array(this.numel());
-          if (contiguous) {
-            for (let row = 0; row < g.length; row++)
-              grad.fill(kind === "mean" ? g[row] / count : g[row], row * count, (row + 1) * count);
-            return grad;
-          }
-          const ties = new Float64Array(extreme ? out.length : 0);
-          if (extreme)
-            for (let i = 0; i < grad.length; i++) {
-              const j = index(i);
-              if (this.raw[i] === out[j]) ties[j]++;
-            }
-          for (let i = 0; i < grad.length; i++) {
-            const j = index(i);
-            grad[i] = extreme
-              ? (g[j] / ties[j]) * Number(this.raw[i] === out[j])
-              : kind === "mean"
-                ? g[j] / count
-                : g[j];
+          const grad = new Float64Array(input.length);
+          for (let row = 0; row < g.length; row++) {
+            grad.fill(kind === "mean" ? g[row] / count : g[row], row * count, (row + 1) * count);
           }
           return grad;
         },
@@ -1312,6 +1298,22 @@ function selectionScalar(value: number, dtype: DType) {
   return tensor(value, { dtype });
 }
 
+// A padding mask such as [batch, time, 1] picks a whole row at once.
+// Stop where the mask varies or a non-scalar operand would need to repeat.
+function selectionWidth(shape: Shape, mask: Shape, a: Tensor, b: Tensor) {
+  let width = 1;
+  for (let d = 1; d <= shape.length; d++) {
+    const size = shape[shape.length - d];
+    if ((mask[mask.length - d] ?? 1) !== 1 ||
+        (a.numel() !== 1 && a.shape[a.ndim - d] !== size) ||
+        (b.numel() !== 1 && b.shape[b.ndim - d] !== size)) {
+      break;
+    }
+    width *= size;
+  }
+  return width;
+}
+
 export function where(condition: Tensor, input: Operand, other: Operand): Tensor {
   if (condition.dtype !== "bool") throw new TypeError("Expected a boolean condition");
   const asTensor = (a: Operand, b: Operand) => {
@@ -1325,20 +1327,52 @@ export function where(condition: Tensor, input: Operand, other: Operand): Tensor
   const select = project(shape, condition.shape);
   const left = project(shape, a.shape),
     right = project(shape, b.shape);
-  const out = new Float64Array(numel(shape));
-  const mask = condition.data;
-  for (let i = 0; i < out.length; i++) out[i] = mask[select(i)] ? a.raw[left(i)] : b.raw[right(i)];
+  const dtype = a.dtype === b.dtype ? a.dtype : promote(a.dtype, b.dtype);
+  const out = storage(dtype, numel(shape));
+  const track = recording && (a.requiresGrad || b.requiresGrad);
+  const mask = track ? condition.data : condition.raw;
+  const width = selectionWidth(shape, condition.shape, a, b);
+  if (width === 1) {
+    for (let i = 0; i < out.length; i++) {
+      out[i] = mask[select(i)] ? a.raw[left(i)] : b.raw[right(i)];
+    }
+  } else {
+    for (let i = 0; i < out.length; i += width) {
+      const yes = mask[select(i)];
+      const source = yes ? a.raw : b.raw;
+      if (source.length === 1) {
+        out.fill(source[0], i, i + width);
+      } else {
+        const start = yes ? left(i) : right(i);
+        for (let j = 0; j < width; j++) {
+          out[i + j] = source[start + j];
+        }
+      }
+    }
+  }
+  if (!track) {
+    return new Tensor(out, { dtype }, shape);
+  }
   function branch(x: Tensor, index: typeof left, yes: boolean): Edge {
     return [
       x,
       (g) => {
         const grad = new Float64Array(x.numel());
-        for (let i = 0; i < g.length; i++) if (!!mask[select(i)] === yes) grad[index(i)] += g[i];
+        const step = x.numel() === 1 ? 0 : 1;
+        for (let i = 0; i < g.length; i += width) {
+          if (!!mask[select(i)] !== yes) {
+            continue;
+          }
+          const start = index(i);
+          for (let j = 0; j < width; j++) {
+            grad[start + j * step] += g[i + j];
+          }
+        }
         return grad;
       },
     ];
   }
-  return Tensor.op(shape, a.dtype === b.dtype ? a.dtype : promote(a.dtype, b.dtype), out, [
+  return Tensor.fromBuffer(shape, dtype, out, [
     branch(a, left, true),
     branch(b, right, false),
   ]);

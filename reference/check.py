@@ -121,6 +121,11 @@ with tempfile.TemporaryDirectory() as directory:
                torch.randn(3, 4, 5, dtype=dtype))
         record("std", lambda x: x.std(1), torch.randn(2, 5, 3, dtype=dtype))
         record("std", lambda x: x.std(1), torch.tensor([[1, 1, 1], [-1, 0, 1]], dtype=dtype))
+        record("maskedMean", lambda x, mask, y: torch.where(mask, x, y).mean(1),
+               torch.randn(3, 7, 5, dtype=dtype), torch.rand(3, 7, 1) > .4, torch.randn(5, dtype=dtype))
+        record("spatialMax", lambda x: x.amax((1, 2), keepdim=True),
+               torch.randint(-2, 3, (2, 4, 3, 5)).to(dtype))
+        record("channelSum", lambda x: x.sum((0, 2, 3)), torch.randn(3, 5, 4, 3, dtype=dtype))
     save_file(model.state_dict(), path / "model.safetensors")
     save_file(tensors, path / "reference.safetensors", metadata={"source": "PyTorch"})
     (path / "cases.json").write_text(json.dumps(cases))

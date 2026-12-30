@@ -27,6 +27,9 @@ const operations = {
   gather: (x, ids) => x.gather(1, ids),
   logsumexp: (x) => x.logsumexp(1),
   variance: (x) => x.variance([0, 2], 0, true),
+  maskedMean: (x, mask, y) => torch.where(mask, x, y).mean(1),
+  spatialMax: (x) => x.amax([1, 2], true),
+  channelSum: (x) => x.sum([0, 2, 3]),
   std: (x) => x.std(1),
   softmax: (x) => x.softmax(1),
 };
