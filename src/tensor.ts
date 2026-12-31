@@ -2,7 +2,7 @@ import { axis, broadcast, inferred, numel, offset, project, reduction, same, str
 import { reduceBlocks } from "./reductions.js";
 import { moments } from "./moments.js";
 import { multiply, multiplyInt32, multiplyRows } from "./matrix.js";
-import { expTail } from "./normalization.js";
+import { expTail, softmaxBackward } from "./normalization.js";
 import { rankedIndices } from "./ranking.js";
 import { uniform, normal } from "./random.js";
 
@@ -1078,13 +1078,16 @@ export class Tensor {
           for (let row = 0; row < rows; row++) {
             const start = Math.floor(row / inner) * inner * n + (row % inner);
             if (blocked?.[row]) continue;
+            if (mode === "softmax") {
+              softmaxBackward(probs!, g, grad, start, n, inner);
+              continue;
+            }
             let sum = 0;
             let peak = -1;
             if (mode !== "logsumexp")
               for (let j = 0; j < n; j++) {
                 const i = start + j * inner;
-                if (mode === "softmax") sum += probs![i] * g[i];
-                else if (probs![i] > 0.5 && Number.isFinite(g[i])) peak = i;
+                if (probs![i] > 0.5 && Number.isFinite(g[i])) peak = i;
                 else sum += g[i];
               }
             // Separate the dominant class so neither 1 - p nor the sum of
@@ -1096,12 +1099,7 @@ export class Tensor {
             for (let j = 0; j < n; j++) {
               const i = start + j * inner;
               if (i === peak) continue;
-              grad[i] =
-                mode === "logsumexp"
-                  ? probs![i] * g[row]
-                  : mode === "softmax"
-                    ? probs![i] * (g[i] - sum)
-                    : g[i] - probs![i] * sum;
+              grad[i] = mode === "logsumexp" ? probs![i] * g[row] : g[i] - probs![i] * sum;
             }
           }
           return grad;

@@ -344,6 +344,29 @@ test("bidirectional attention matches full masks for partial blocks and broadcas
   }
 });
 
+test("cached, causal and masked attention retain gradients for a dominant key", () => {
+  for (const dtype of ["float32", "float64"]) {
+    const opts = { dtype, requiresGrad: true };
+    const q = torch.tensor([[1], [1]], opts);
+    const k = torch.tensor([[20], [0]], opts);
+    const v = torch.tensor([[1], [0]], opts);
+    const seed = torch.tensor([[0], [1e18]], { dtype });
+    const delta = Math.exp(-40) * seed.get(1, 0);
+    for (const mask of [{}, { isCausal: true }, { attnMask: causalMask(2, 2) }]) {
+      const y = F.scaledDotProductAttention(q, k, v, { scale: 2, ...mask });
+      for (let i = 0; i < 2; i++) {
+        q.zeroGrad();
+        k.zeroGrad();
+        v.zeroGrad();
+        y.backward(seed);
+        assert.ok(torch.allclose(q.grad, torch.tensor([[0], [40 * delta]], opts), 1e-6, 0));
+        assert.ok(torch.allclose(k.grad, torch.tensor([[2 * delta], [-2 * delta]], opts), 1e-6, 0));
+        assert.ok(torch.allclose(v.grad, torch.tensor([[seed.get(1, 0)], [delta]], opts), 1e-6, 0));
+      }
+    }
+  }
+});
+
 test("unmasked training matches composed operations on both sides of the probability cache limit", () => {
   torch.manualSeed(165);
   for (const [rows, cols] of [[33, 65], [513, 1024]]) {

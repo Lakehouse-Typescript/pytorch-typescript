@@ -1,4 +1,5 @@
 import { multiply, multiplyRows } from "./matrix.js";
+import { softmaxBackward } from "./normalization.js";
 import { broadcast, numel, project, same, type Shape } from "./shape.js";
 import { type DType, isGradEnabled, type Storage, Tensor } from "./tensor.js";
 
@@ -197,10 +198,7 @@ export function blockedAttention(
       multiplyRows(g, dest, value.raw, source * width, dp, 0, count, n, width);
       // Reuse dP for d(Q @ K.T), including the derivative of scaling.
       for (let base = 0; base < count * n; base += n) {
-        const end = base + n;
-        let sum = 0;
-        for (let i = base; i < end; i++) sum += p[i] * dp[i];
-        for (let i = base; i < end; i++) dp[i] = p[i] * (dp[i] - sum) * factor;
+        softmaxBackward(p, dp, dp, base, n, 1, factor);
       }
       if (dq) multiply(dp, 0, n, 1, key.raw, source * depth, dq, offset * depth, count, depth, n);
       if (dk) multiply(dp, 0, 1, n, query.raw, offset * depth, dk, source * depth, n, depth, count);

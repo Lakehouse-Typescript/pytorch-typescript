@@ -47,6 +47,31 @@ test("wide class rows preserve the sum of small probabilities in either class or
   }
 });
 
+test("softmax preserves dominant gradients and ignores a common upstream offset", () => {
+  for (const dtype of ["float32", "float64"]) {
+    const x = torch.tensor([[40, 0, 0], [0, 40, 40]], { dtype, requiresGrad: true });
+    const seed = torch.tensor([[2, 0, 3], [-1, 1e18, 3]], { dtype });
+    x.softmax(0).backward(seed);
+    const t = Math.exp(-40);
+    const large = t * seed.get(1, 1);
+    for (const [i, expected] of [3 * t, -large, 0, -3 * t, large, 0].entries()) {
+      close(x.grad.data[i], expected, dtype);
+    }
+  }
+});
+
+test("softmax handles cancelling, constant and nonfinite upstream values", () => {
+  function gradient(logits, seed) {
+    const x = torch.tensor(logits, { dtype: "float64", requiresGrad: true });
+    x.softmax().backward(torch.tensor(seed, { dtype: "float64" }));
+    return x.grad.toArray();
+  }
+  const g = gradient([Math.log(4), 0, 0], [1e18, -4e18, 1]);
+  close(g[2], 5 / 36, "float64");
+  assert.deepEqual(gradient([0.04, 0], [Number.MAX_VALUE, Number.MAX_VALUE]), [0, 0]);
+  assert.deepEqual(gradient([40, 0], [Infinity, 0]), [NaN, -Infinity]);
+});
+
 test("logSoftmax keeps tiny upstream terms along a strided class dimension", () => {
   const x = torch.tensor([[40, 0], [0, 40]], { dtype: "float64", requiresGrad: true });
   const t = Math.exp(-40);
