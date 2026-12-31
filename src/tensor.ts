@@ -1,7 +1,7 @@
 import { axis, broadcast, inferred, numel, offset, project, reduction, same, strides, type Shape } from "./shape.js";
 import { reduceBlocks } from "./reductions.js";
 import { moments } from "./moments.js";
-import { multiply, multiplyRows } from "./matrix.js";
+import { multiply, multiplyInt32, multiplyRows } from "./matrix.js";
 import { expTail } from "./normalization.js";
 import { rankedIndices } from "./ranking.js";
 import { uniform, normal } from "./random.js";
@@ -1153,6 +1153,16 @@ export class Tensor {
     const loops = bBatch.length ? batches : 1;
     const a = this.raw,
       w = b.raw;
+    const dtype = promote(this.dtype, b.dtype);
+    if (dtype === "int32") {
+      const out = new Int32Array(numel(shape));
+      if (k && out.length) {
+        for (let t = 0; t < loops; t++) {
+          multiplyInt32(a, left(t) * m * k, w, right(t) * k * n, out, t * rows * n, rows, n, k, transposed);
+        }
+      }
+      return new Tensor(out, { dtype }, shape);
+    }
     const compute = (mode: "out" | "left" | "right", g?: Float64Array) => {
       const out = new Float64Array(mode === "out" ? numel(shape) : mode === "left" ? a.length : w.length);
       if (!k || !rows || !n) return out;
@@ -1173,7 +1183,7 @@ export class Tensor {
       }
       return out;
     };
-    return Tensor.op(shape, promote(this.dtype, b.dtype), compute("out"), [
+    return Tensor.op(shape, dtype, compute("out"), [
       [this, (g) => compute("left", g)],
       [b, (g) => compute("right", g)],
     ]);

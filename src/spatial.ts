@@ -95,6 +95,14 @@ export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOp
     }
   const pixels = x.raw,
     weights = weight.raw;
+  const integer = x.dtype === "int32" && weight.dtype === "int32";
+  function addIntTap(out: Float64Array, a: number, b: number, rows: number, cols: number, coefficient: number) {
+    for (let row = 0; row < rows; row++, a += sh * w, b += ow) {
+      for (let j = 0, u = a; j < cols; j++, u += sw) {
+        out[b + j] = (out[b + j] + Math.imul(pixels[u], coefficient)) | 0;
+      }
+    }
+  }
   function run(mode: "forward" | "input" | "weight", grad?: Float64Array) {
     const out = new Float64Array(
       mode === "forward" ? numel(dims) : mode === "input" ? x.numel() : weight.numel(),
@@ -111,9 +119,14 @@ export function conv2d(x: Tensor, weight: Tensor, bias?: Tensor, options: ConvOp
             const coefficient = weights[wi];
             let a = (first + ic) * area + src,
               b = plane + dest;
-            if (mode === "forward") {
-              for (let row = 0; row < rows; row++, a += sh * w, b += ow)
-                for (let j = 0, u = a; j < cols; j++, u += sw) out[b + j] += pixels[u] * coefficient;
+            if (integer) {
+              addIntTap(out, a, b, rows, cols, coefficient);
+            } else if (mode === "forward") {
+              for (let row = 0; row < rows; row++, a += sh * w, b += ow) {
+                for (let j = 0, u = a; j < cols; j++, u += sw) {
+                  out[b + j] += pixels[u] * coefficient;
+                }
+              }
             } else if (mode === "input") {
               for (let row = 0; row < rows; row++, a += sh * w, b += ow)
                 for (let j = 0, u = a; j < cols; j++, u += sw) out[u] += grad![b + j] * coefficient;

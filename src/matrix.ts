@@ -1,5 +1,48 @@
 import type { Storage } from "./tensor.js";
 
+// A single int32 product can exceed the exact integer range of a JS number.
+// Wrap each multiply and add so even long dot products keep their low bits.
+export function multiplyInt32(
+  a: Storage,
+  a0: number,
+  b: Storage,
+  b0: number,
+  out: Int32Array,
+  dest: number,
+  m: number,
+  n: number,
+  k: number,
+  transposed: boolean,
+) {
+  const step = transposed ? 1 : n;
+  const col = transposed ? k : 1;
+  for (let i = 0; i < m; i++, a0 += k) {
+    let j = 0;
+    // Share each left value across four adjacent output columns.
+    for (; j + 3 < n; j += 4) {
+      let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+      for (let p = 0, y = b0 + j * col; p < k; p++, y += step) {
+        const v = a[a0 + p];
+        s0 = (s0 + Math.imul(v, b[y])) | 0;
+        s1 = (s1 + Math.imul(v, b[y + col])) | 0;
+        s2 = (s2 + Math.imul(v, b[y + 2 * col])) | 0;
+        s3 = (s3 + Math.imul(v, b[y + 3 * col])) | 0;
+      }
+      out[dest++] = s0;
+      out[dest++] = s1;
+      out[dest++] = s2;
+      out[dest++] = s3;
+    }
+    for (; j < n; j++) {
+      let sum = 0;
+      for (let p = 0, y = b0 + j * col; p < k; p++, y += step) {
+        sum = (sum + Math.imul(a[a0 + p], b[y])) | 0;
+      }
+      out[dest++] = sum;
+    }
+  }
+}
+
 // Add A @ B to C. Strides let us read either matrix in its original layout.
 // A four-by-four tile shares reads of both inputs. Each sum stays in JS double
 // precision and visits the reduction dimension in input order.

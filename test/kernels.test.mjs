@@ -5,6 +5,43 @@ import { torch, nn } from "pytorch-typescript";
 const F = nn.functional;
 const grad = { dtype: "float64", requiresGrad: true };
 
+test("int32 matmul preserves low bits in dot products and broadcast batches", () => {
+  const ints = (values) => torch.tensor(values, { dtype: "int32" });
+  const m = 2147483647;
+  assert.equal(ints([m]).matmul(ints([m])).item(), 1);
+  const a = ints([[m, 1, m], [-m, 1, m]]).reshape(2, 1, 1, 3);
+  const b = ints([[m, -m], [1, 1], [-m, m]]);
+  const y = a.matmul(torch.stack([b, b.neg()]));
+  assert.equal(y.dtype, "int32");
+  assert.deepEqual(y.toArray(), [[[[1, 1]], [[-1, -1]]], [[[-1, 3]], [[1, -3]]]]);
+  const weights = ints([[m, m], [m, -m], [1, 0], [0, -1], [m, 1]]);
+  const row = ints([m, m]);
+  const expected = [2, 0, m, -m, -2147483648];
+  assert.deepEqual(row.matmul(weights.T).toArray(), expected);
+  assert.deepEqual(F.linear(row, weights).toArray(), expected);
+  assert.deepEqual(ints([[], []]).matmul(torch.zeros([0, 3], { dtype: "int32" })).toArray(), [
+    [0, 0, 0],
+    [0, 0, 0],
+  ]);
+  const w = torch.tensor([0.5], grad);
+  const mixed = ints([m]).matmul(w);
+  assert.equal(mixed.item(), m / 2);
+  mixed.backward();
+  assert.equal(w.grad.item(), m);
+});
+
+test("int32 linear and grouped convolution keep small terms between cancelling products", () => {
+  const m = 2147483647;
+  const opts = { dtype: "int32" };
+  const x = torch.tensor([[m, 1, m], [-m, 1, m]], opts);
+  const w = torch.tensor([[m, 1, -m], [-m, 1, m]], opts);
+  const bias = torch.tensor([2, -3], opts);
+  assert.deepEqual(F.linear(x, w, bias).toArray(), [[3, -2], [1, 0]]);
+  const y = F.conv2d(x.reshape(2, 1, 3), w.reshape(2, 1, 1, 3), bias, { groups: 2 });
+  assert.equal(y.dtype, "int32");
+  assert.deepEqual(y.toArray(), [[[3]], [[0]]]);
+});
+
 test("linear handles partial tiles, a single row and zero inner dimensions", () => {
   torch.manualSeed(554);
   for (const [rows, cols, inner] of [

@@ -26,6 +26,10 @@ Shape operations materialize contiguous outputs. The `data` getter, `detach()`
 and `stateDict()` return independent snapshots. Use `copy_` to update a leaf,
 then recompute the forward pass. Use `to(dtype)` to cast a tensor.
 
+With int32 inputs, `mul`, `matmul`, `nn.functional.linear` and
+`nn.functional.conv2d` wrap products and sums to signed 32 bits.
+For example, the int32 dot product of `[2147483647]` with itself is `1`.
+
 `get(...indices)` reads one number with one integer per axis. Index from zero
 or use negative positions to count from the end. Call `get()` for a scalar
 or `item()` for a tensor of any shape with exactly one element.
