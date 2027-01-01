@@ -121,3 +121,9 @@ export function min(x: Tensor, dim: number, keepdim?: boolean): import("./tensor
 export function min(x: Tensor, dim?: number, keepdim = false) {
   return dim === undefined ? x.min() : x.min(dim, keepdim);
 }
+export type { StateDict, FloatType } from "./module.js";
+export type { ConvOptions, PoolOptions } from "./spatial.js";
+export type { Reduction, CrossEntropyOptions } from "./functional.js";
+export type { AttentionOptions, EncoderOptions } from "./nn.js";
+export type { AdamOptions, SGDOptions } from "./optim.js";
+export type { DataLoaderOptions } from "./data.js";
