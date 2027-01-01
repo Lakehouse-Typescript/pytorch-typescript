@@ -1,6 +1,6 @@
 {
   "name": "pytorch-typescript",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Train neural networks on the CPU in TypeScript and exchange model weights with Python PyTorch using SafeTensors.",
   "license": "Apache-2.0",
   "repository": {
