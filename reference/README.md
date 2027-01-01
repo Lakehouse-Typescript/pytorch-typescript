@@ -1,5 +1,7 @@
 # Local verification
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md) · [Guide](../GUIDE.md)
+
 Run these commands from a source checkout after `npm ci` and `npm run build`.
 
 | Command | Check |

@@ -1,6 +1,8 @@
 # PyTorch TypeScript operations
 
-[Quick start](README.md#quick-start) · [pytorch-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Guide](GUIDE.md)
+
+[Tensors](#tensors) · [Neural networks](#neural-networks) · [Recurrent layers](#recurrent-layers) · [Training and exchange](#training-and-exchange)
 
 This independent implementation covers dense CPU training and inference with
 first-order reverse-mode differentiation. The API uses camelCase for methods

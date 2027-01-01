@@ -1,6 +1,8 @@
 # PyTorch training and model exchange
 
-[Quick start](README.md) · [Import a typed view](#import-a-typed-view) · [Train on sequences](#train-on-sequences) · [Read a single prediction](#read-a-single-prediction) · [Inspect gradients](#inspect-gradients) · [Exchange weights with Python](#exchange-weights-with-python) · [Resume training](#resume-training) · [Stop between training batches](#stop-between-training-batches)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
+
+[Import a typed view](#import-a-typed-view) · [Train on sequences](#train-on-sequences) · [Read a single prediction](#read-a-single-prediction) · [Inspect gradients](#inspect-gradients) · [Exchange weights with Python](#exchange-weights-with-python) · [Resume training](#resume-training) · [Stop between training batches](#stop-between-training-batches)
 
 ## Import a typed view
 
