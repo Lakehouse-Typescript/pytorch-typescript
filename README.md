@@ -1,4 +1,4 @@
-# PyTorch TypeScript
+# PyTorch TypeScript - Train neural networks with tensors and autograd
 
 Train a neural network in Node.js or a browser using JavaScript typed arrays. Tensor operations and gradient calculations run on the CPU. Use SafeTensors to share model weights with PyTorch in Python.
 
